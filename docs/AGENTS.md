@@ -14,7 +14,7 @@ fail ≤ 50、log ≤ 8KiB、config 快照 ≤ 64KiB、todo 快照 ≤ 200 条�
 | 文件 | 职责 |
 |---|---|
 | `src/agents/assesser.ts` | 验收判定纯函数 + `nightmare_assess` 工具工厂（`createAssesserTool`） |
-| `src/agents/testflight.ts` | 四套件测试执行（`execFile` 数组参数）+ 机读报告 + `nightmare_testflight` 工具工厂 |
+| `src/agents/testflight.ts` | 五套件测试执行（`execFile` 数组参数）+ 机读报告 + `nightmare_testflight` 工具工厂（`browser` 为 Playwright 可选套件，需显式点名 + 配置启用，绝不自动跑） |
 | `src/agents/pipeline.ts` | fork/回滚快照、任务分类、designer 大纲、自主调度、管线状态机 |
 | `agents/assessor.md` | opencode 原生 agent 文件（文件名即 agent 名；`tools` 为对象映射 `{tool: true}`；省略 `model` 即继承会话模型） |
 | `agents/testflight.md` | opencode 原生 agent 文件（同上） |
@@ -55,9 +55,11 @@ pass:true + refined:false（直接通过）
 | `smoke` | `npm test --if-present` | exit 0 |
 | `smoke-dryrun` | `npm run <script> -- --dry-run`（脚本名白名单） | exit 0 |
 | `security-grep` | `git grep -n -E -i <secret-pattern> -- .` | 无命中（exit 1） |
+| `browser`（可选，需显式 `suite=browser` + `testflight.browser.enabled=true`，绝不自动跑） | 先 `npx --no-install playwright --version` 探测，再 `npx -y playwright test [testDir/files]` | exit 0；未启用/无用例/playwright 缺失/浏览器缺失 → `pass:false + skipped:true + reason`（不报错、不装包） |
 
-机读报告：`{ suite, pass, fail, log }`（`log` 先脱敏后截断 8KiB）。
-只读 + 执行测试命令，不写业务代码；harness 不可用记 `harness-error` fail。
+机读报告：`{ suite, pass, fail, log }`（`browser` 跳过时另带 `skipped/reason`，`fail=[]`；`log` 先脱敏后截断 8KiB）。
+只读 + 执行测试命令，不写业务代码；harness 不可用记 `harness-error` fail（`browser` 缺 harness 改记 `skipped`）。
+`browser` 目标：用户 `testDir` > 配置 `testflight.browser.testDir` > 自动沿用仓库既有用例（`tests/browser → tests/e2e → e2e → tests → playwright` 首个存在者，无则 skipped）；`files` 选择性执行只跑 preselect 白名单（`testflight.browser.files` 非空时调用方 `files` 必须为其子集，路径禁 `..`、限 `*.(spec|test).(ts|js|mjs|tsx|jsx)`）。
 
 ## 4. Pipeline 状态机
 
@@ -92,6 +94,9 @@ outline → work → testflight → assess ─┬─ pass && refined → polish 
 | 项 | 默认 | 说明 |
 |---|---|---|
 | `refineAfterAccept` | `false` | 验收通过后做一次 polish；assesser 与 pipeline 共用语义 |
+| `testflight.browser.enabled` | `false`（缺省禁用） | `true` 才允许显式 `suite=browser` 执行 Playwright；其他值一律 skipped，绝不自动跑 |
+| `testflight.browser.testDir` | 自动探测（见 §3） | browser 缺省测试目录；调用方 `testDir` 优先 |
+| `testflight.browser.files` | `[]`（不限） | browser preselect 白名单：非空时只跑其中用例文件 |
 | `maxAgents` | `5` | 本管线并发上限，钳制永不大于硬上限 5 |
 
 `resolvePipelineConfig` / `resolveAssesserConfig` 做钳制与 env 回退；

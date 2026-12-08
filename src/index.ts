@@ -36,6 +36,8 @@ import {
 } from "./agents/assesser.js"
 import type { AssesserVerdict, AssesserConfig } from "./agents/assesser.js"
 import { createTestflightTool } from "./agents/testflight.js"
+import { createMirrorTool, resolveMirrorConfig, applyMirrorResult } from "./agents/mirror.js"
+import type { MirrorTarget } from "./agents/mirror.js"
 import {
   forkSession,
   restoreFork,
@@ -72,12 +74,20 @@ export { recordUsage, estimateTokens }
 // ---------------------------------------------------------------- config schema
 export type BudgetUnit = "tokens" | "usd"
 export type ContextAction = "ask" | "compact"
+export type PermissionMode = "sandbox" | "full"
+
+export interface NightmarePermissions {
+  /** sandbox (default): extra advisory on non-nightmare_* tools; full: no extra intercept. Denylist enforced in both. */
+  mode: PermissionMode
+}
 
 export interface NightmareConfig {
   /** 双轨预算：soft 仅参考 warn（永不阻断），hard 阻断并粘滞 kill（含 commit）。 */
   budget: { soft: BudgetTrack; hard: BudgetTrack }
   context: { warnAt: number; forceAt: number; action: ContextAction }
   disabledTools: string[]
+  /** 全局权限开关：sandbox（默认）| full；denylist 两档都强制执行、full 也绕不过。 */
+  permissions: NightmarePermissions
   /** Default false = never auto-commit. Autonomous commit below is staged-only. */
   autoCommit: boolean
   repo: { maxFiles: number; maxBytes: number; maxDepth: number }
@@ -85,12 +95,15 @@ export interface NightmareConfig {
   refineAfterAccept?: boolean
   /** 工具结果文本自动记入偏好片段缓冲（默认 true；失败/超限不抛，静默跳过）。 */
   profileAutoCollect: boolean
+  /** 画像总结默认目标（默认 both；未设置时走 NIGHTMARE_MIRROR_TARGET 环境变量）。 */
+  mirror?: { target?: MirrorTarget }
 }
 
 export const DEFAULT_CONFIG: NightmareConfig = {
   budget: { soft: { ...DEFAULT_SOFT }, hard: { ...DEFAULT_HARD } },
   context: { warnAt: 0.7, forceAt: 0.9, action: "ask" },
   disabledTools: ["question"],
+  permissions: { mode: "sandbox" },
   autoCommit: false,
   profileAutoCollect: true,
   repo: { maxFiles: 200, maxBytes: 65_536, maxDepth: 5 },
@@ -163,6 +176,10 @@ export async function loadConfig(explicit?: Partial<NightmareConfig>): Promise<N
   if (process.env.NIGHTMARE_DISABLED_TOOLS) {
     cfg.disabledTools = process.env.NIGHTMARE_DISABLED_TOOLS.split(",").map((s) => s.trim()).filter(Boolean)
   }
+  if (process.env.NIGHTMARE_PERMISSIONS_MODE !== undefined) {
+    const m = normalizePermissionMode(process.env.NIGHTMARE_PERMISSIONS_MODE)
+    cfg.permissions = { mode: m }
+  }
   if (process.env.NIGHTMARE_PROFILE_AUTOCOLLECT !== undefined) {
     const v = process.env.NIGHTMARE_PROFILE_AUTOCOLLECT.trim().toLowerCase()
     cfg.profileAutoCollect = !(v === "0" || v === "false" || v === "no" || v === "off")
@@ -206,6 +223,8 @@ export async function loadConfig(explicit?: Partial<NightmareConfig>): Promise<N
   cfg.context.warnAt = clamp01(cfg.context.warnAt, 0.7)
   cfg.context.forceAt = clamp01(cfg.context.forceAt, 0.9)
   if (cfg.context.forceAt < cfg.context.warnAt) cfg.context.forceAt = cfg.context.warnAt
+  // permissions: invalid/missing → sandbox (fail-closed default).
+  cfg.permissions = { mode: normalizePermissionMode((cfg.permissions as unknown as { mode?: unknown } | undefined)?.mode) }
   // H-2: config-provided maxBytes is clamped to the global hard cap.
   cfg.repo.maxBytes = Math.min(Math.max(1, Math.floor(cfg.repo.maxBytes || 0) || DEFAULT_CONFIG.repo.maxBytes), HARD_MAX_BYTES)
   return cfg
@@ -315,6 +334,64 @@ export function isDisabled(cfg: NightmareConfig, toolName: string): boolean {
 
 export function disabledMessage(toolName: string): string {
   return `nightmare: tool "${toolName}" is disabled by policy (disabledTools). Refused before execution.`
+}
+
+// ---------------------------------------------------------------- global permissions gate (sandbox|full + hard denylist)
+// mode semantics (plugin-level only; host sandbox remains authoritative):
+// - sandbox (default): non-nightmare_* tools get an advisory console.warn
+//   (reference only, never throws); denylist below still throws.
+// - full: no extra intercept on ordinary tools (silent pass); denylist below
+//   still throws and CANNOT be bypassed by full mode.
+// Denylist runs FIRST in tool.execute.before, before killed/budget/disabled,
+// in both modes. Detection is payload-based (command-like fields + JSON
+// fallback, capped) — never executes anything, only refuses to execute.
+export function normalizePermissionMode(v: unknown): PermissionMode {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : ""
+  return s === "full" ? "full" : "sandbox"
+}
+
+/** Destructive-command denylist: each entry is { id, pattern, why }. full 也绕不过。 */
+export const PERMISSIONS_DENYLIST: Array<{ id: string; pattern: RegExp; why: string }> = [
+  { id: "rm-rf-root", pattern: /\brm\s+[^;|&]*-[a-zA-Z]*r[a-zA-Z]*f[^;|&]*\s+(\/|\/\*|\/~|~|\$HOME)(\s|;|$)/, why: "rm -rf on / or ~ ($HOME)" },
+  { id: "rm-rf-root-alt", pattern: /\brm\s+[^;|&]*-[a-zA-Z]*f[a-zA-Z]*r[^;|&]*\s+(\/|\/\*|\/~|~|\$HOME)(\s|;|$)/, why: "rm -fr on / or ~ ($HOME)" },
+  { id: "rm-wildcard-root", pattern: /\brm\s+[^;|&]*\s+\/\*(\s|;|$)/, why: "rm with /* wildcard at filesystem root" },
+  { id: "rm-no-preserve-root", pattern: /--no-preserve-root/, why: "rm --no-preserve-root bypasses root guard" },
+  { id: "mkfs", pattern: /\bmkfs(\.\w+)?\b/, why: "mkfs formats block devices" },
+  { id: "dd-to-device", pattern: /\bdd\b[^;|&]*\bof=\/dev\//, why: "dd writing to /dev/* destroys disks" },
+  { id: "dd-generic", pattern: /\bdd\s+if=/, why: "dd raw copy (destructive device writes)" },
+  { id: "fork-bomb", pattern: /:\(\)\s*\{\s*:\|\s*:\s*&\s*\}\s*;?\s*:/, why: ":() fork bomb" },
+  { id: "pkg-install", pattern: /\b(apt-get|apt|yum|dnf|pacman|zypper|apk|brew)\b[^;|&]*\b(install|update|upgrade)\b/, why: "system package manager update/install" },
+  { id: "sys-write", pattern: /(>|tee\s|\bdd\b[^;|&]*\bof=)\s*\/(etc|boot|sys|proc)\//, why: "redirect/write into /etc /boot /sys /proc" },
+  { id: "sys-path-exec", pattern: /\b(chmod|chown|rm|mv|cp|ln)\b[^;|&]*\s+\/(etc|boot|sys|proc)(\/|(\s|;|$))/, why: "mutating /etc /boot /sys /proc" },
+  { id: "chmod-777-root", pattern: /\bchmod\b[^;|&]*777[^;|&]*\s+\/(\s|;|$|\/\*)/, why: "chmod 777 on / (recursive world-writable root)" },
+  { id: "chmod-R-777", pattern: /\bchmod\b[^;|&]*-R[^;|&]*777/, why: "chmod -R 777 (recursive world-writable)" },
+]
+
+/** Collect command-like text from a before-gate payload (capped, read-only). */
+export function extractCommandText(p: Record<string, unknown>): string {
+  const parts: string[] = []
+  for (const k of ["command", "cmd", "script", "input", "args", "text", "toolInput", "params"]) {
+    const v = (p as Record<string, unknown>)[k]
+    if (typeof v === "string" && v) parts.push(v)
+    else if (v && typeof v === "object") {
+      try { parts.push(JSON.stringify(v)) } catch { /* ignore */ }
+    }
+  }
+  // Fallback: whole payload (covers host-native bash/exec shapes we do not enumerate).
+  try { parts.push(JSON.stringify(p)) } catch { /* ignore */ }
+  return parts.join("\n").slice(0, 8_192)
+}
+
+export function matchDenyReason(text: string): string | null {
+  for (const d of PERMISSIONS_DENYLIST) {
+    d.pattern.lastIndex = 0
+    if (d.pattern.test(text)) return `${d.id}: ${d.why}`
+  }
+  return null
+}
+
+export function deniedMessage(reason: string): string {
+  return `nightmare: destructive command refused by denylist (${reason}). Not bypassable by permissions.mode=full.`
 }
 
 // ---------------------------------------------------------------- H-4 session privacy: redaction + field whitelist
@@ -561,6 +638,14 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
   const assesserCfg = resolveAssesserConfig(
     cfg.refineAfterAccept === undefined ? undefined : { refineAfterAccept: cfg.refineAfterAccept },
   )
+  // Mirror config: explicit NightmareConfig value wins; otherwise env/default
+  // via resolveMirrorConfig (NIGHTMARE_MIRROR_TARGET).
+  const mirrorTarget = cfg.mirror?.target
+  const mirrorCfg = resolveMirrorConfig(
+    mirrorTarget === "persona" || mirrorTarget === "prefs" || mirrorTarget === "both"
+      ? { defaultTarget: mirrorTarget }
+      : undefined,
+  )
   // Dual-track probe for the Assesser: hard-exceeded → "stop",
   // soft-exceeded → "warn", else "ok" (only "ok" counts as budget-sufficient).
   const dualProbe = (sid: string) => dualProbeVerdict(cfg, sid)
@@ -763,9 +848,14 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
       args: { type: "object", properties: {} },
       execute: async (_a, ctx) => commitPreview(dirOf(ctx.directory)),
     },
-    // ---- agents lane: assess + testflight (verdict/report only, no auto-spawn) ----
+    // ---- agents lane: assess + testflight + mirror (verdict/report/summary only, no auto-spawn) ----
     nightmare_assess: createAssesserTool(dualProbe, assesserCfg),
     nightmare_testflight: createTestflightTool((ctxDir) => dirOf(ctxDir)),
+    nightmare_mirror: createMirrorTool(
+      (sid) => pendingDistill(sid, getPersona(sid)),
+      (sid, r) => applyMirrorResult(sid, r),
+      mirrorCfg,
+    ),
     // ---- todo lane: fail-closed list; setStatus clearing triggers auto-assess ----
     nightmare_todo_create: {
       description: "Create the session goal list (single active list). Forks usage/todo/config into memory first.",
@@ -931,7 +1021,8 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
   }
 
   return {
-    // Gate 1: killed-first → hard-throw → soft-warn → disabled-tools, all BEFORE execution.
+    // Gate 1: denylist-first (both modes, full cannot bypass) → killed-first
+    // → hard-throw → soft-warn → disabled-tools → sandbox-advisory, all BEFORE execution.
     // Gate 2: usage is accumulated AFTER execution, then hard is re-checked to
     // arm the sticky kill marker (next before-gate refuses without one extra tool).
     event: async ({ event }: { event: { type: string; properties?: Record<string, unknown> } }) => {
@@ -939,6 +1030,12 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
       const toolName = strArg(p.tool ?? p.name)
       if (event.type === "tool.execute.before") {
         const sessionID = strArg(p.sessionID, "default")
+        // 0) Destructive-command denylist FIRST — enforced in both
+        // sandbox and full modes; full CANNOT bypass. Payload-based only.
+        const denyReason = matchDenyReason(extractCommandText(p as Record<string, unknown>))
+        if (denyReason) {
+          throw new Error(deniedMessage(denyReason))
+        }
         // Dual-track: killed sessions refused first (incl. commit).
         assertNotKilled(sessionID)
         const hard = checkHard(cfg.budget.hard, sessionID)
@@ -950,6 +1047,11 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
           console.warn(soft.text) // reference only — never throws
         }
         if (toolName && isDisabled(cfg, toolName)) throw new Error(disabledMessage(toolName))
+        // 1) Sandbox advisory (sandbox only; full = silent pass on ordinary
+        // tools). Reference only — never throws; host sandbox stays authoritative.
+        if (toolName && cfg.permissions.mode !== "full" && !toolName.startsWith("nightmare_")) {
+          console.warn(`nightmare: sandbox mode — external tool "${toolName}" passes with advisory review only (denylist still enforced; host sandbox remains authoritative).`)
+        }
         // Context self-judgment near thresholds (ratio supplied by host when available)
         const ratio = Number(p.contextRatio ?? p.contextUsage ?? NaN)
         if (Number.isFinite(ratio)) {

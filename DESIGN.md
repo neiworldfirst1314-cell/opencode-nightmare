@@ -23,15 +23,17 @@ opencode-nightmare/
 
 ## 3. 流程
 ```
-tool.execute.before → assertNotKilled（已 kill 直接拒绝一切，含 commit）
+tool.execute.before → denylist? 抛错拒绝（首行，sandbox/full 都执行，full 绕不过）
+                    → assertNotKilled（已 kill 直接拒绝一切，含 commit）
                     → hard 超限? 抛错终止任务 / soft 超限? console.warn 参考放行
                     → disabledTools? 拒绝并说明
+                    → sandbox 且外部工具? console.warn advisory（full 则静默放行）
                     → contextRatio? force→maybeCompact / warn→提示
 tool.execute.after  → recordUsage(sessionID, tokens|estimate, usd) → hard 复查超限则打粘滞标记 + warn
 只读工具            → git status/diff/log · file_list/read · session_list/read（限本会话+脱敏） · commit_preview · sidebar（自定义工具返回 JSON 视图：settings/todo/tokens/compacts，非 omo 右侧栏原生渲染；soft 轨 used 只读） · branch_list · repo_read · ci_preview · todo_list
 验收/测试            → assess（todolist 清空触发；fix 只记录不自启 agent，上限 2 轮） · testflight（typecheck/smoke/dry-run/security-grep，只读+执行测试）
 todo 写工具          → todo_create/add/status/close（fail-closed：done 要 evidence，skipped 要 reason） · todo_fork/rollback（内存快照/回滚，usage 只增不减）
-画像工具             → persona_get/set（10k 上限，超限拒绝+精简提示） · prefs_get/append/merge（15k 上限） · profile_distill（collect/pending/clear；after 门自动 collect 可关）
+画像工具             → persona_get/set（10k 上限，超限拒绝+精简提示） · prefs_get/append/merge（15k 上限） · profile_distill（collect/pending/clear；after 门自动 collect 可关） · mirror（画像总结 plan/apply，写经 setPersona/mergePrefs 受控回写）
 写工具               → branch_create / repo_write / ci_apply（一律 confirm:true + 私库 isPrivate 校验 + 审计；凭证只走 env）
 提交                → 默认无 commit 工具；autoCommit:true 才注册 nightmare_commit（仅提交已暂存，禁 add -A，拒含密钥暂存），
                       且仍受 before 门（hard kill / disabledTools）约束，工具内不再重复查预算
@@ -42,6 +44,7 @@ todo 写工具          → todo_create/add/status/close（fail-closed：done �
 budget:  { soft: { limit, unit: "tokens"|"usd" }, hard: { limit, unit } }  // soft 参考 warn 永不阻断；hard 阻断+粘滞 kill
 context: { warnAt: 0..1, forceAt: 0..1 (≥warnAt), action: "ask"|"compact" }
 disabledTools: string[]        // 默认 ["question"]，before-hook 抛错拦截
+permissions: { mode: "sandbox"|"full" } // 默认 sandbox；full 下普通工具不拦截；denylist 破坏性指令 before 首行强制拒绝、full 绕不过（13 项见 docs/PERMISSIONS.md；env NIGHTMARE_PERMISSIONS_MODE）
 autoCommit: boolean             // 默认 false；true 才允许自主提交
 refineAfterAccept?: boolean     // 默认 false；验收通过且预算足时做一次 polish
 profileAutoCollect: boolean      // 默认 true；after 门自动 recordExcerpt（失败静默跳过），env NIGHTMARE_PROFILE_AUTOCOLLECT=0 可关
@@ -58,6 +61,9 @@ repo: { maxFiles, maxBytes, maxDepth }
 | hard 轨超限 | `before` 抛错终止任务 + 打粘滞标记；`after` 累加后复查，超限打标记 + warn（下次 `before` 拒绝） |
 | soft 轨超限 | `console.warn` 参考放行，永不阻断 |
 | 工具在 `disabledTools` | `before` 抛错 `nightmare: tool "X" is disabled…`，不执行 |
+| denylist 破坏性指令（13 项） | `before` 首行抛错 `nightmare: destructive command refused by denylist…`；`sandbox`/`full` 都执行，`full` 绕不过 |
+| `sandbox` + 外部非 `nightmare_*` 工具 | `console.warn` advisory 放行（reference only，永不阻断；宿主 sandbox 仍权威） |
+| `full` + 普通工具 | 静默放行（沙箱不拦截普通工具；denylist/disabled/budget 照常） |
 | context ≥ warnAt | warn 提示收敛范围 |
 | context ≥ forceAt + action=compact + 宿主有 `client.session.compact` | 调宿主 compact（成功才计数；失败只记日志，不转人工确认） |
 | context ≥ forceAt + action=ask 或宿主无 compact | 降级提示语，不自动动作（提示文本含"请确认"字样仅为建议文案，无宿主 confirm 交互） |
