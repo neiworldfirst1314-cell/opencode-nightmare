@@ -1,0 +1,25 @@
+{
+  "name": "opencode-nightmare",
+  "version": "0.1.0",
+  "description": "Lightweight OpenCode v2 plugin: per-session budget, context thresholds, disabled-tools gate, read-only repo tools. No resident service, no heavy deps.",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@opencode-ai/plugin": "*"
+  },
+  "peerDependenciesMeta": {
+    "@opencode-ai/plugin": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.6.11"
+  }
+}

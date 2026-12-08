@@ -1,0 +1,22 @@
+# nightmare restricted CI template: node-ci
+# 注意：CI 只允许经 src/repoOps.ts preview → confirm:true 落盘到
+# .github/workflows/nightmare-ci.yml。禁止手写 workflow 直写。
+# 受限变量：仅 nodeVersion ∈ {18, 20, 22}（默认 20）。
+name: nightmare-ci
+'on':
+  push:
+    branches:
+      - '**'
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci || npm install
+      - run: npm run typecheck --if-present
+      - run: npm test --if-present

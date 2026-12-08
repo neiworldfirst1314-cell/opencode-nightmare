@@ -1,0 +1,138 @@
+# AGENTS 车道说明（Assesser 验收 / Testflight 测试 / Pipeline 自动管线）
+
+范围：`src/agents/assesser.ts`、`src/agents/testflight.ts`、`src/agents/pipeline.ts`、
+`agents/assesser.md`、`agents/testflight.md`、本文档。
+禁区：**不得修改 `src/index.ts` 及其他车道 `src` 文件**（`usage/budget/repoOps/omo/sidebar` 只读对接）；
+接线由 Orchestrator 合入 `src/index.ts`（片段见 §6）。
+
+设计约束（与全插件一致）：4G 低内存、无常驻（无定时器/watcher/全局缓存）、
+零运行时依赖（仅 Node 内置 + `import type`）；内存 guard：findings ≤ 50、
+fail ≤ 50、log ≤ 8KiB、config 快照 ≤ 64KiB、todo 快照 ≤ 200 条。
+
+## 1. 文件清单
+
+| 文件 | 职责 |
+|---|---|
+| `src/agents/assesser.ts` | 验收判定纯函数 + `nightmare_assess` 工具工厂（`createAssesserTool`） |
+| `src/agents/testflight.ts` | 四套件测试执行（`execFile` 数组参数）+ 机读报告 + `nightmare_testflight` 工具工厂 |
+| `src/agents/pipeline.ts` | fork/回滚快照、任务分类、designer 大纲、自主调度、管线状态机 |
+| `agents/assesser.md` | omo agent 定义（触发/输入/输出/工具白名单） |
+| `agents/testflight.md` | omo agent 定义（触发/输入/输出/工具白名单） |
+
+对接面（只读，不改）：`getBudgetState/getUsageStats`（`usage.ts`）、
+`NightmareConfig/disabledTools` 门控（`index.ts`）、`sanitizeForLog` 规则（`repoOps.ts`）。
+
+## 2. Assesser 状态机
+
+触发：`shouldTriggerAssess(pendingTodos)` —— pending == 0 即触发。
+
+```
+todolist 清空
+   │
+   ▼
+findings.length > 0 ? ──是──┬── 预算充足(verdict==ok) → pass:false + fix{findings, instruction, maxRounds:2}
+   │                         └── 预算不足 → pass:false，无fix（如实上报停止）
+   │
+   否
+   │
+   ▼
+refineAfterAccept开 && 预算充足 ? ──是──→ pass:true + refined:true（一次polish）
+   │
+   否
+   ▼
+pass:true + refined:false（直接通过）
+```
+
+机读结论：`{ pass, findings, fixed, refined, fix?, note }`。
+`refineAfterAccept` 默认 `false`；解析：显式参数 > `NIGHTMARE_REFINE_AFTER_ACCEPT=1` > 默认。
+预算充足定义：`getBudgetState(...).verdict === "ok"`（`warn/stop` 均视为不足）。
+
+## 3. Testflight 套件
+
+| suite | 命令（execFile 数组参数） | pass 条件 |
+|---|---|---|
+| `typecheck` | `npm run typecheck --if-present` | exit 0 |
+| `smoke` | `npm test --if-present` | exit 0 |
+| `smoke-dryrun` | `npm run <script> -- --dry-run`（脚本名白名单） | exit 0 |
+| `security-grep` | `git grep -n -E -i <secret-pattern> -- .` | 无命中（exit 1） |
+
+机读报告：`{ suite, pass, fail, log }`（`log` 先脱敏后截断 8KiB）。
+只读 + 执行测试命令，不写业务代码；harness 不可用记 `harness-error` fail。
+
+## 4. Pipeline 状态机
+
+每次任务自动含 designer 大纲（`buildOutline` 五节：需求理解/方案/变更清单/测试计划/验收标准）
++ Assesser 验收。
+
+```
+outline → work → testflight → assess ─┬─ pass && refined → polish → done
+                                      ├─ pass && !refined → done（直接通过）
+                                      ├─ !pass && fix && 预算足 && 轮次未尽 → fix(激活fixer) → work…
+                                      └─ !pass && (预算不足/超轮) → stopped（如实上报）
+终态：done / stopped（nextStage 对终态返回自身）
+```
+
+工作前 fork：`forkSession(sessionID, usage, todos, configJson)` 快照到内存对象；
+回滚：`restoreFork(fork)` 恢复 todo/配置，usage 计数只增不减（delta 作废声明，不回调）。
+
+自主调度 `planSchedule(kind, budgetSufficient, config)`：
+
+| 条件 | 模式 | 运行位 |
+|---|---|---|
+| 预算不足（任何任务） | serial | 首位 running，其余 queued（一次跑一位） |
+| `simple` + 预算足 | serial | designer → worker → assesser（无并行收益） |
+| `standard` + 预算足 | parallel | designer + worker + testflight 同跑，assesser/fixer 排队 |
+| `heavy` + 预算足 | parallel | designer + 2×worker + testflight 同跑，assesser/fixer 排队 |
+
+硬上限：运行位总数 ≤ `maxAgents` ≤ `MAX_AGENTS=5`，超限一律进 `queued`（按序释放）。
+`fixer` 为按需 reserve：恒排队，仅 `decideAfterAssess` 返回 `fix` 时激活。
+
+## 5. 配置
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `refineAfterAccept` | `false` | 验收通过后做一次 polish；assesser 与 pipeline 共用语义 |
+| `maxAgents` | `5` | 本管线并发上限，钳制永不大于硬上限 5 |
+
+`resolvePipelineConfig` / `resolveAssesserConfig` 做钳制与 env 回退；
+Orchestrator 未来合入 `NightmareConfig` 时以本车道默认对齐。
+
+## 6. 接线片段（Orchestrator 合入 `src/index.ts`，本车道不代劳）
+
+```ts
+import { createAssesserTool, resolveAssesserConfig } from "./agents/assesser.js";
+import { createTestflightTool } from "./agents/testflight.js";
+import { shouldTriggerAssess, assess } from "./agents/assesser.js";
+import { getBudgetState } from "./usage.js";
+
+// 1) NightmarePlugin tools 表中追加（门控复用既有 disabledTools/budget）：
+const assesserCfg = resolveAssesserConfig(); // 或从 NightmareConfig 透传 refineAfterAccept
+tools.nightmare_assess = createAssesserTool(
+  (sid) => getBudgetState(cfg.budget, sid),
+  assesserCfg,
+);
+tools.nightmare_testflight = createTestflightTool(
+  (ctxDir) => (host as { directory?: string })?.directory ?? ctxDir ?? process.cwd(),
+);
+
+// 2) todolist 清空事件 → 触发验收（伪代码，按宿主实际 todo 事件名调整）：
+// if (event.type === "todo.updated") {
+//   const pending = Number((event.properties as any)?.pending ?? 0);
+//   if (shouldTriggerAssess(pending)) {
+//     const sid = strArg((event.properties as any)?.sessionID, "default");
+//     const verdict = assess({ findings: [], config: assesserCfg,
+//       budgetSufficient: getBudgetState(cfg.budget, sid).verdict === "ok" });
+//     // verdict.fix → 派发 fixer；verdict.refined → 一次 polish；否则 done/stopped（见 decideAfterAssess）。
+//   }
+// }
+```
+
+工具键名：`nightmare_assess`（判定）、`nightmare_testflight`（测试执行）。
+`agents/*.md` 的 `tools:` 白名单与此处注册键名保持一致；写工具一律不得加入两 agent 白名单。
+
+## 7. 本车道验证
+
+- `tsc --noEmit -p /path/to/opencode-nightmare/tsconfig.json`：**未执行**——本环境无 TypeScript 编译器（`node_modules` 为空、无全局 tsc），且安装会改动车道外的 `package.json`/`package-lock.json`，故不擅自安装，待 Orchestrator 在验证环境中补跑。
+- 已做轻量自检：三模块仅 `import type` 跨模块（运行依赖仅 `node:child_process`），导入目标（`usage.js` 的 `BudgetState`/`UsageStats`、同目录类型）均存在，无运行时循环。
+- 未启动任何实例/进程，无 swap 操作（按任务约束）。
+- 待 Orchestrator 在具备 root/swap 的验证环境中复跑全量 `tsc` + 冒烟。

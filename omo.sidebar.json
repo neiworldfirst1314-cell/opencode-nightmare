@@ -1,0 +1,35 @@
+{
+  "$schema": "opencode-nightmare omo sidebar example — static view shape, render-only",
+  "id": "nightmare-sidebar",
+  "sessionRef": "…9f3a",
+  "sections": [
+    {
+      "id": "settings",
+      "title": "核心设置（只读）",
+      "rows": [
+        { "label": "budget", "value": "1200 / 100000 tokens · warn" },
+        { "label": "context", "value": "warn 70% · force 90% · ask" },
+        { "label": "disabledTools", "value": "question" },
+        { "label": "autoCommit", "value": "off" }
+      ]
+    },
+    {
+      "id": "todo",
+      "title": "Todo",
+      "rows": [],
+      "note": "后续功能，敬请期待（占位：暂无 todo 逻辑）。"
+    },
+    {
+      "id": "tokens",
+      "title": "已用 Token",
+      "rows": [{ "label": "used", "value": "1200 / 100000 tokens" }],
+      "note": "数据槽：由 usage 接口（checkBudget）读入，侧栏不自行统计。"
+    },
+    {
+      "id": "compacts",
+      "title": "压缩次数",
+      "rows": [{ "label": "count", "value": "0" }],
+      "note": "数据槽：由 usage/宿主压缩计数读入，侧栏不自行统计。"
+    }
+  ]
+}

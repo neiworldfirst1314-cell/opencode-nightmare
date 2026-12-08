@@ -1,0 +1,52 @@
+# opencode-nightmare
+
+轻量 OpenCode v2 插件：会话预算、自判上下文阈值、禁用工具门、只读仓库最小集。零运行时依赖，无常驻服务，适合 4G 小机器。
+
+## 安装
+
+```bash
+# 1. 插件本体（本仓库），无需 npm install（零依赖）
+# 2. 在你的 opencode.json 中注册：
+{
+  "plugin": ["file:///path/to/opencode-nightmare/src/index.ts"]
+}
+```
+
+> 不需要 `plugin.json`；不需要 oh-my-opencode-slim。
+
+## 配置
+
+复制示例并改名：
+
+```bash
+cp opencode-nightmare/config.example.json ./nightmare.config.json
+```
+
+或用环境变量：`NIGHTMARE_CONFIG=/path/to/json`，
+`NIGHTMARE_BUDGET_LIMIT=100000`，`NIGHTMARE_BUDGET_UNIT=tokens|usd`，
+`NIGHTMARE_DISABLED_TOOLS=question,webfetch`。
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `budget.soft/hard.{limit,unit}` | `soft 100000 tokens / hard 200000 tokens` | soft 超限仅 `warn` 参考（永不阻断），hard 超限抛错终止一切（含 commit）；`hard>=soft` 同单位时自动钳制 |
+| `refineAfterAccept` | `false` | 验收无不足且预算充足时做一次 polish，否则直接通过 |
+| `context.warnAt/forceAt/action` | `0.7/0.9/ask` | 接近阈值自判提示；达强制值 `compact` 调宿主 compact，缺失时降级提示 |
+| `disabledTools` | `["question"]` | 执行前拦截并说明原因 |
+| `autoCommit` | `false` | 默认不提交；`true` 才注册自主提交工具，且不绕过预算/禁用 |
+| `repo.maxFiles/maxBytes/maxDepth` | `200/65536/5` | 扫描范围上限 |
+
+## 使用
+
+- 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar` / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`；写工具（需 `confirm:true` + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
+- 提交策略：默认只有 `nightmare_commit_preview`（展示 `status`+`diffstat` 等批准，不提交）；`autoCommit:true` 才出现 `nightmare_commit`。
+- `todoStore`（`list/add/update`，按调用方 session 桥接）为真实现；`setStatus` 清空列表时自动跑验收链（结论只记录，最多 fix 2 轮，不自启新 agent）；fork/回滚经 `nightmare_todo_fork` / `nightmare_todo_rollback`。
+- 旧单轨配置 `{ budget: { unit, limit, onExceeded } }` 仍兼容：`limit`→soft+hard 同值；`onExceeded:"stop"` 保留 hard 阻断，其余只走 soft 语义（hard 停放于不可达上限）。
+- 禁用示例：`"disabledTools": ["question"]` 后调用 question 会直接返回 `nightmare: tool "question" is disabled…`。
+
+## 验证
+
+```bash
+cd opencode-nightmare && npx -y tsc --noEmit   # 通过即骨架可用
+node -e "import('./src/index.ts')"             # 由 opencode 侧 ts-loader 加载（裸 node 不直接跑 ts）
+```
+实际以宿主加载为准：在 OpenCode 中打开项目，确认 7+1 个 `nightmare_*` 工具可见、超预算/禁用行为符合 DESIGN.md 矩阵。

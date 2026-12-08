@@ -1,0 +1,20 @@
+{
+  "$schema": "opencode-nightmare config example — copy to nightmare.config.json next to opencode.json, or set NIGHTMARE_CONFIG=/path/to/json",
+  "budget": {
+    "soft": { "limit": 100000, "unit": "tokens" },
+    "hard": { "limit": 200000, "unit": "tokens" }
+  },
+  "refineAfterAccept": false,
+  "context": {
+    "warnAt": 0.7,
+    "forceAt": 0.9,
+    "action": "ask"
+  },
+  "disabledTools": ["question"],
+  "autoCommit": false,
+  "repo": {
+    "maxFiles": 200,
+    "maxBytes": 65536,
+    "maxDepth": 5
+  }
+}
