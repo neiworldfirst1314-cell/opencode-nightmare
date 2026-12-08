@@ -16,8 +16,8 @@ fail ≤ 50、log ≤ 8KiB、config 快照 ≤ 64KiB、todo 快照 ≤ 200 条�
 | `src/agents/assesser.ts` | 验收判定纯函数 + `nightmare_assess` 工具工厂（`createAssesserTool`） |
 | `src/agents/testflight.ts` | 四套件测试执行（`execFile` 数组参数）+ 机读报告 + `nightmare_testflight` 工具工厂 |
 | `src/agents/pipeline.ts` | fork/回滚快照、任务分类、designer 大纲、自主调度、管线状态机 |
-| `agents/assesser.md` | omo agent 定义（触发/输入/输出/工具白名单） |
-| `agents/testflight.md` | omo agent 定义（触发/输入/输出/工具白名单） |
+| `agents/assessor.md` | opencode 原生 agent 文件（文件名即 agent 名；`tools` 为对象映射 `{tool: true}`；省略 `model` 即继承会话模型） |
+| `agents/testflight.md` | opencode 原生 agent 文件（同上） |
 
 对接面（只读，不改）：`getBudgetState/getUsageStats`（`usage.ts`）、
 `NightmareConfig/disabledTools` 门控（`index.ts`）、`sanitizeForLog` 规则（`repoOps.ts`）。
@@ -128,7 +128,7 @@ tools.nightmare_testflight = createTestflightTool(
 ```
 
 工具键名：`nightmare_assess`（判定）、`nightmare_testflight`（测试执行）。
-`agents/*.md` 的 `tools:` 白名单与此处注册键名保持一致；写工具一律不得加入两 agent 白名单。
+`agents/*.md` 的 `tools:` 白名单与此处注册键名保持一致；写工具一律不得加入两 agent 白名单（对象映射 `{tool: true}` 形式）。注：omo 3.0.5 AgentOverrideConfigSchema 严格模式下无 `tools`/`name` 字段，`model: inherit` 非法（已删除），详见各 agent 文件尾部“模型与 schema 说明”。
 
 ## 7. 本车道验证
 

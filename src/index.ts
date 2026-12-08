@@ -1,5 +1,5 @@
 // opencode-nightmare — lightweight OpenCode v2 plugin (single entry, zero runtime deps).
-// Loads via opencode.json: { "plugin": ["file://./opencode-nightmare/src/index.ts"] }
+// Loads via opencode.json: { "plugins": ["file://./opencode-nightmare/src/index.ts"] }
 // No plugin.json needed. No oh-my-opencode dependency. Node builtins + type-only peer only.
 // Single-entry wiring: usage counters (./usage.js), sidebar view (./omo.js) and
 // repo/branch/CI ops (./repoOps.js) are imported here; sibling modules never
@@ -216,6 +216,15 @@ export function isDualBudgetOk(cfg: NightmareConfig, sessionID: string): boolean
 }
 
 /**
+ * Hard-track-only sufficiency for fix/refine decisions (Assesser pipeline).
+ * Soft-exceeded MUST NOT block rework: soft is reference-only for ordinary
+ * tools (warn, never throw) and stays that way; fix/refine look at hard only.
+ */
+export function isHardBudgetOk(cfg: NightmareConfig, sessionID: string): boolean {
+  return !checkHard(cfg.budget.hard, sessionID).exceeded
+}
+
+/**
  * Adapt the dual tracks to the { verdict, used } shape the Assesser probe
  * expects: hard-exceeded → "stop", soft-exceeded → "warn", else "ok".
  * (Read-only mapping; checkHard may arm the sticky marker as a side effect,
@@ -242,12 +251,42 @@ export function checkContext(cfg: NightmareConfig, ratio: number): ContextVerdic
 
 export interface CompactResult { text: string; compacted: boolean }
 
-/** Try host compact; degrade to a prompt string when the host lacks the API. */
+/** v2 SDK shape first ({ path: { id } }), legacy shape ({ sessionID }) as fallback. */
+async function callSessionCompact(host: unknown, sessionID: string): Promise<void> {
+  const session = (host as { client?: { session?: { compact?: (a?: unknown) => Promise<unknown> } } } | null)?.client?.session
+  const fn = session?.compact
+  if (typeof fn !== "function") throw new Error("nightmare: host session.compact unavailable.")
+  let lastErr: unknown = null
+  for (const arg of [{ path: { id: sessionID } }, { sessionID }]) {
+    try {
+      await fn.call(session, arg as never)
+      return
+    } catch (e) { lastErr = e }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("nightmare: host session.compact failed in all shapes.")
+}
+
+/** v2 SDK shape first ({ path: { id } }), legacy shape ({ sessionID }) as fallback. */
+async function callSessionGet(host: unknown, id: string): Promise<unknown> {
+  const session = (host as { client?: { session?: { get?: (a?: unknown) => Promise<unknown> } } } | null)?.client?.session
+  const fn = session?.get
+  if (typeof fn !== "function") throw new Error("nightmare: host session.get unavailable.")
+  let lastErr: unknown = null
+  for (const arg of [{ path: { id } }, { sessionID: id }]) {
+    try {
+      return await fn.call(session, arg as never)
+    } catch (e) { lastErr = e }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("nightmare: host session.get failed in all shapes.")
+}
+
+/** Try host compact; degrade to a prompt string when the host lacks the API or every shape fails. */
 export async function maybeCompact(host: unknown, cfg: NightmareConfig, sessionID: string): Promise<CompactResult> {
-  const client = (host as { client?: { session?: { compact?: (a?: unknown) => Promise<unknown> } } } | null)?.client
-  if (cfg.context.action === "compact" && client?.session && typeof client.session.compact === "function") {
-    await client.session.compact({ sessionID } as never)
-    return { text: "nightmare: context forced → host compact invoked.", compacted: true }
+  if (cfg.context.action === "compact") {
+    try {
+      await callSessionCompact(host, sessionID)
+      return { text: "nightmare: context forced → host compact invoked.", compacted: true }
+    } catch { /* fall through to read-only prompt fallback below */ }
   }
   // action=ask or missing API → self-judgment prompt, no auto action (not counted).
   return { text: "nightmare: context threshold reached — please confirm: /compact now, or continue with reduced scope?", compacted: false }
@@ -391,18 +430,24 @@ function getFixRounds(sessionID: string): number {
 export interface ClearedAssessResult {
   triggered: boolean
   verdict: AssesserVerdict | null
-  /** fix verdicts are only recorded ("fix-recorded"), never executed here. */
-  decision: "done" | "polish" | "fix-recorded" | "stopped"
+  /** fix verdicts are only recorded ("fix-recorded"), never executed here. "needs-assess" = cleared but awaiting human nightmare_assess (never auto-pass). */
+  decision: "done" | "polish" | "fix-recorded" | "stopped" | "needs-assess"
   fixRoundsUsed: number
   reason: string
 }
 
 /**
- * setStatus cleared the list → shouldTriggerAssess → assess → decideAfterAssess.
- * The auto-trigger carries no external findings (findings: []); a fix verdict
- * only RECORDS the conclusion (counter capped at MAX_FIX_ROUNDS = 2) — this
- * layer never spawns fixer agents. Never throws for the assess outcome itself
- * (hard-budget kill stays enforced by the before-gate).
+ * setStatus cleared the list → shouldTriggerAssess → record a PENDING
+ * acceptance conclusion. The auto-trigger carries no external findings
+ * (findings: []), so it MUST NOT judge "验收通过": a pass verdict here would
+ * be dishonest. Instead this returns decision "needs-assess" with verdict
+ * null and an explicit prompt to call nightmare_assess manually. Nothing is
+ * auto-dispatched here — no fixer agent is spawned by this layer, and the
+ * conclusion states that plainly. Never throws for the assess outcome
+ * itself (hard-budget kill stays enforced by the before-gate).
+ *
+ * Budget note: fix/refine sufficiency looks at the HARD track only
+ * (isHardBudgetOk); a soft-exceeded reference state never blocks rework.
  */
 export function autoAssessIfCleared(
   cfg: NightmareConfig,
@@ -414,18 +459,18 @@ export function autoAssessIfCleared(
   if (!defaultTodoStore.isCleared(sid) || !shouldTriggerAssess(pending)) {
     return { triggered: false, verdict: null, decision: "done", fixRoundsUsed: getFixRounds(sid), reason: "todo not cleared — assess not triggered." }
   }
-  const sufficient = isDualBudgetOk(cfg, sid)
-  const used = getFixRounds(sid)
-  const verdict = assess({ findings: [], fixed: [], config: assesserCfg, budgetSufficient: sufficient, fixRoundsUsed: used })
-  const d = decideAfterAssess(verdict, used, sufficient)
-  if (d.spawnFixer) {
-    const next = Math.min(used + 1, MAX_FIX_ROUNDS)
-    touchCappedMap(fixRoundsBySession, sid, next)
-    return { triggered: true, verdict, decision: "fix-recorded", fixRoundsUsed: next, reason: `assess fix recorded (round ${next}/${MAX_FIX_ROUNDS}); no agent spawned — the model dispatches the fixer. ${d.reason}` }
+  void cfg
+  void assesserCfg
+  return {
+    triggered: true,
+    verdict: null,
+    decision: "needs-assess",
+    fixRoundsUsed: getFixRounds(sid),
+    reason:
+      `todo cleared at revision ${defaultTodoStore.revision(sid)} — auto check recorded as PENDING acceptance only ` +
+      `(no findings were collected here, so this is NOT an acceptance pass). ` +
+      `Call nightmare_assess with findings for a real verdict; no fixer was auto-dispatched.`,
   }
-  if (d.next === "polish") return { triggered: true, verdict, decision: "polish", fixRoundsUsed: used, reason: d.reason }
-  if (d.next === "stopped") return { triggered: true, verdict, decision: "stopped", fixRoundsUsed: used, reason: d.reason }
-  return { triggered: true, verdict, decision: "done", fixRoundsUsed: used, reason: d.reason }
 }
 
 /** 工作前 fork：usage + todo + 配置快照进内存（覆盖同 session 旧 fork）。 */
@@ -437,18 +482,18 @@ export function forkTodoSession(cfg: NightmareConfig, sessionID: string): Sessio
   return pipe
 }
 
-/** 回滚：todo 恢复到位；usage 计数只增不减（delta 作废声明见 plan.usageNote）。 */
+/** 回滚：只恢复 todo；usage 计数只增不减，config 快照仅记录、从不写回（见 note）。 */
 export function rollbackTodoSession(sessionID: string): { restored: boolean; plan: RestorePlan | null; note: string } {
   const sid = sessionID || "default"
   const rec = forkBySession.get(sid)
-  if (!rec) return { restored: false, plan: null, note: `nightmare rollback: no fork for session "${sid}" — nothing to restore.` }
+  if (!rec) return { restored: false, plan: null, note: `nightmare todo rollback: no fork for session "${sid}" — nothing to restore.` }
   if (rec.todo) defaultTodoStore.restore(rec.todo)
   return {
     restored: !!rec.todo,
     plan: restoreFork(rec.pipe),
     note: rec.todo
-      ? `nightmare rollback: session "${sid}" todo restored from fork (${rec.pipe.takenAt}).`
-      : `nightmare rollback: session "${sid}" had no todo list at fork — config/usage note only.`,
+      ? `nightmare todo rollback: session "${sid}" todo restored from fork (${rec.pipe.takenAt}); config/usage NOT restored (usage counters only move forward, config snapshot is record-only).`
+      : `nightmare todo rollback: session "${sid}" had no todo list at fork — nothing to restore; config/usage never restored (record-only).`,
   }
 }
 
@@ -570,16 +615,19 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
       args: { type: "object", properties: { sessionID: { type: "string" } }, required: ["sessionID"] },
       execute: async (a, ctx) => {
         // H-4: current-session only + field whitelist + secret redaction.
+        // Dual-shape read: v2 SDK { path: { id } } first, legacy { sessionID }
+        // fallback; an API that exists but throws still falls back to the
+        // read-only string (never throws for read failures).
         const current = strArg((ctx as { sessionID?: string }).sessionID, "")
         const wanted = strArg(a.sessionID)
         if (!current || wanted !== current) throw new Error("nightmare: cross-session read refused.")
-        const client = (host as { client?: { session?: { get?: (x: unknown) => Promise<unknown> } } })?.client
-        if (client?.session && typeof client.session.get === "function") {
-          const raw = await client.session.get({ sessionID: wanted } as never)
+        try {
+          const raw = await callSessionGet(host, wanted)
           const summary = pickSessionFields(raw)
           return redactSecrets(JSON.stringify(summary).slice(0, HARD_MAX_BYTES))
+        } catch {
+          return "nightmare: host session.get unavailable (read-only fallback)."
         }
-        return "nightmare: host session.get unavailable (read-only fallback)."
       },
     },
     // Read-only sidebar view (omo lane): renders settings/todo/tokens/compacts.
@@ -712,10 +760,16 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
       },
       execute: async (a, ctx) => {
         const sid = sidOf(ctx as { sessionID?: string })
+        // Fork timing: snapshot the PRE-create (possibly empty) state first,
+        // so rollback restores what existed before this list — not the new list.
+        const preTodo = defaultTodoStore.snapshot(sid)
         const objective = strArg(a.objective)
         const items = Array.isArray(a.items) ? (a.items as unknown[]).filter((t) => typeof t === "string") as string[] : []
         const list = defaultTodoStore.createList(sid, objective, items)
         const fork = forkTodoSession(cfg, sid)
+        touchCappedMap(forkBySession, sid, { pipe: fork, todo: preTodo })
+        // New list ⇒ prior fix-round accounting is stale.
+        fixRoundsBySession.delete(sid)
         return { list, forked: true, forkNote: fork.note }
       },
     },
@@ -762,7 +816,13 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
     nightmare_todo_close: {
       description: "Close the session goal list (finished or abandoned; mutations rejected afterwards).",
       args: { type: "object", properties: {} },
-      execute: async (_a, ctx) => defaultTodoStore.close(sidOf(ctx as { sessionID?: string })),
+      execute: async (_a, ctx) => {
+        const sid = sidOf(ctx as { sessionID?: string })
+        const closed = defaultTodoStore.close(sid)
+        // List lifecycle ends ⇒ prior fix-round accounting is stale.
+        fixRoundsBySession.delete(sid)
+        return closed
+      },
     },
     nightmare_todo_fork: {
       description: "Fork now: snapshot usage/todo/config into memory (overwrites previous fork).",
@@ -838,6 +898,13 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
         const sessionID = strArg(p.sessionID, "default")
         const found = extractUsageFromEvent(p as Record<string, unknown>)
         recordUsage(sessionID, found.tokens, found.usd)
+        // Honest labeling: estimated/unknown values are "~approx", never exact.
+        // A placeholder 0 with unknown=true must not be read as "used 0".
+        if (found.unknown) {
+          console.warn(`nightmare: usage for session "${sessionID}" has no host token field — recorded 0 as unknown placeholder (~approx, not exact).`)
+        } else if (found.estimated) {
+          console.warn(`nightmare: usage for session "${sessionID}" estimated ~${found.tokens} tokens (len/4 heuristic, ~approx).`)
+        }
         // Arm the sticky kill marker so the next before-gate refuses directly.
         const hard = checkHard(cfg.budget.hard, sessionID)
         if (hard.exceeded) {

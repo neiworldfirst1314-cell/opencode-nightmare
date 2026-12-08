@@ -1,7 +1,12 @@
-# SIDEBAR — 右侧栏骨架（omo 规范，只读，4G 低内存）
+# SIDEBAR — 自定义只读视图工具（非 omo 右侧栏原生渲染）
 
 > 车道边界：本文件 + `src/omo.ts` + `src/sidebar/*` + `omo.sidebar.json`。
 > 不修改 `src/index.ts` / `src/usage.ts` / `src/repoOps.ts`。接线由 Orchestrator 统一合入。
+>
+> **诚实声明**：`nightmare_sidebar` 是一个**自定义只读工具**，调用后返回
+> JSON 视图（settings/todo/tokens/compacts 四段，见 `omo.sidebar.json`）。
+> 它**不是** omo 右侧栏原生渲染，不挂载 omo TUI 侧栏、不推送、不常驻。
+> “侧栏”一词在本插件中仅指该 JSON 视图的数据形状。
 
 ## 1. 四块内容
 
@@ -58,14 +63,14 @@ tools["nightmare_sidebar"] = createSidebarTool(
 mkdir /tmp/omo-isolated && cd /tmp/omo-isolated
 cat > opencode.json <<'EOF'
 {
-  "plugin": ["file:///path/to/opencode-nightmare/src/index.ts"]
+  "plugins": ["file:///path/to/opencode-nightmare/src/index.ts"]
 }
 EOF
 cp /path/to/opencode-nightmare/config.example.json ./nightmare.config.json
 
 # 2) 启动后检查：
 #    - 工具列表出现 nightmare_sidebar（只读），与 7+1 个 nightmare_* 并存；
-#    - 调用 nightmare_sidebar({}) 返回四段 sections，与 omo.sidebar.json 同形；
+#    - 调用 nightmare_sidebar({}) 返回四段 sections，与 omo.sidebar.json 同形（纯 JSON 视图，非 omo 右侧栏原生渲染）；
 #    - settings 显示脱敏值（无密钥/无完整路径/无正文），todo 为空+占位文案；
 #    - tokens 值 == checkBudget().used，compacts == 注入计数（当前为 0）；
 #    - 调用前后 git status 干净（证明无写操作）。

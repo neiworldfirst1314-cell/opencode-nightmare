@@ -132,32 +132,32 @@ export function assertValidBranchName(name: unknown): asserts name is string {
   }
 }
 
-// ---------------------------------------------------------------- 目标仓库校验（绑定根 + private 属性）
+// ---------------------------------------------------------------- 目标仓库校验（显式 root 参数，无全局可变绑定）
+//
+// 历史兼容说明：bindRepoRoot / getBoundRepoRoot 保留导出签名，调用方无需改代码。
+// 现不再维护模块全局 boundRepoRoot；bindRepoRoot 退化为纯校验函数（绝对路径→
+// resolve 后返回，无副作用）；getBoundRepoRoot 恒返回 null（兼容旧判空逻辑）；
+// assertBound 仅校验本次传入的 cwd/root 为绝对路径。真正的写前门仍是
+// verifyTargetRepo 的 origin + private 双校验 + 各操作的 resolveInRoot 实链门。
 
-let boundRepoRoot: string | null = null;
-
-/** 绑定目标仓库根（写前必须已绑定）。只接受绝对路径，解析后缓存。 */
+/** 兼容校验函数：只校验绝对路径并返回 resolve 结果，不再绑定全局。 */
 export function bindRepoRoot(root: string): string {
   if (typeof root !== "string" || !path.isAbsolute(root)) {
     throw new Error("nightmare: bindRepoRoot 需要绝对路径。");
   }
-  boundRepoRoot = path.resolve(root);
-  return boundRepoRoot;
+  return path.resolve(root);
 }
 
+/** 兼容保留：恒返回 null（已无全局绑定，调用方判空逻辑保持可用）。 */
 export function getBoundRepoRoot(): string | null {
-  return boundRepoRoot;
+  return null;
 }
 
 function assertBound(cwd: string): string {
-  if (!boundRepoRoot) {
-    throw new Error("nightmare: 未绑定目标仓库根，写操作拒绝。请先绑定已授权的私库本地路径后再试。");
+  if (typeof cwd !== "string" || cwd.length === 0 || !path.isAbsolute(cwd)) {
+    throw new Error("nightmare: 目标路径须为绝对路径，写操作拒绝。");
   }
-  const abs = path.resolve(cwd);
-  if (abs !== boundRepoRoot && !abs.startsWith(boundRepoRoot + path.sep)) {
-    throw new Error("nightmare: 目标路径不在已绑定仓库根内，写操作拒绝。");
-  }
-  return boundRepoRoot;
+  return path.resolve(cwd);
 }
 
 export interface PrivateCheck {
@@ -214,34 +214,48 @@ function joinLexical(root: string, rel: string): string {
   return abs;
 }
 
-/** 解析 symlink 后二次校验，确保真实路径仍在 root 内。父目录不存在时校验词法路径。 */
+function isBoundaryError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return msg.includes("路径越界") || msg.includes("symlink 越界");
+}
+
+/** 解析 symlink 后二次校验，确保真实路径仍在 root 内。越界/异常一律原样抛出，禁止回退词法路径。 */
 async function resolveInRoot(root: string, rel: string): Promise<string> {
   if (typeof rel !== "string" || rel.length === 0) throw new Error("nightmare: 路径为空，拒绝。");
-  const abs = joinLexical(root, rel);
+  const abs = joinLexical(root, rel); // 词法越界在此直接抛出
   const dir = path.dirname(abs);
+  let realDir: string;
   try {
-    const realDir = await fs.realpath(dir);
-    const realAbs = path.join(realDir, path.basename(abs));
-    const absRoot = path.resolve(root);
-    let realRoot = absRoot;
-    try {
-      realRoot = await fs.realpath(absRoot);
-    } catch { /* root 不存在则用词法根 */ }
-    if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) {
-      throw new Error("nightmare: symlink 越界（realpath 落在 root 外），拒绝。");
+    realDir = await fs.realpath(dir);
+  } catch (e) {
+    if (isBoundaryError(e)) throw e; // symlink 越界不得当“不存在”处理
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return abs; // 父目录不存在（新建文件）：词法校验已通过
+    throw e;
+  }
+  const realAbs = path.join(realDir, path.basename(abs));
+  const absRoot = path.resolve(root);
+  let realRoot = absRoot;
+  try {
+    realRoot = await fs.realpath(absRoot);
+  } catch (e) {
+    if (isBoundaryError(e)) throw e;
+    if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+    /* root 不存在则用词法根 */
+  }
+  if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) {
+    throw new Error("nightmare: symlink 越界（realpath 落在 root 外），拒绝。");
+  }
+  // 文件自身若已存在且是 symlink，解析后再验一次；仅 ENOENT（不存在）回退，其余原样抛出。
+  try {
+    const realSelf = await fs.realpath(abs);
+    if (realSelf !== realRoot && !realSelf.startsWith(realRoot + path.sep)) {
+      throw new Error("nightmare: symlink 越界（文件实链落在 root 外），拒绝。");
     }
-    // 文件自身若已存在且是 symlink，解析后再验一次。
-    try {
-      const realSelf = await fs.realpath(abs);
-      if (realSelf !== realRoot && !realSelf.startsWith(realRoot + path.sep)) {
-        throw new Error("nightmare: symlink 越界（文件实链落在 root 外），拒绝。");
-      }
-      return realSelf;
-    } catch {
-      return realAbs;
-    }
-  } catch {
-    return abs; // 父目录不存在（新建文件）：词法校验已通过
+    return realSelf;
+  } catch (e) {
+    if (isBoundaryError(e)) throw e;
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return realAbs;
+    throw e;
   }
 }
 
@@ -332,10 +346,16 @@ export async function writeFileScoped(
     );
   }
   if (!opts.skipRepoVerify) await verifyTargetRepo(root, { authToken: opts.authToken });
+  // 预校验（词法 + 实链）：失败即抛，不继续。
+  const preAbs = await resolveInRoot(root, rel);
+  await fs.mkdir(path.dirname(preAbs), { recursive: true });
+  // 双校验收敛 TOCTOU：mkdir 后、open 前紧贴再验一次，取最新实链路径打开。
   const abs = await resolveInRoot(root, rel);
-  await fs.mkdir(path.dirname(abs), { recursive: true });
   const fh = await fs.open(abs, "w");
   try {
+    // 打开后确认常规文件（防 symlink/目录/fifo 替换）。
+    const st = await fh.stat();
+    if (!st.isFile()) throw new Error("nightmare: 非普通文件，拒绝写入。");
     const buf = Buffer.from(content, "utf8");
     for (let off = 0; off < buf.length; off += limits.chunkSize) {
       await fh.write(buf.subarray(off, off + limits.chunkSize));
@@ -350,12 +370,12 @@ export async function writeFileScoped(
 // ---------------------------------------------------------------- 分支操作
 
 export async function listBranches(root: string, opts: { authToken?: string | null } = {}): Promise<string[]> {
-  // 只读：列举本地 + 远端分支名（清洗后返回）。
-  const out = await runGitSafe(["branch", "--", "--list", "--all"], root, { authToken: opts.authToken ?? null });
+  // 只读：列举本地 + 远端分支名（清洗后返回）。选项须在 -- 之前。
+  const out = await runGitSafe(["branch", "--list", "--all", "--"], root, { authToken: opts.authToken ?? null });
   return out
     .split("\n")
-    .map((l) => l.replace(/^\*\s*/, "").trim().replace(/^remotes\//, ""))
-    .filter(Boolean)
+    .map((l) => l.replace(/^[\s*+]+/, "").trim().replace(/^remotes\//, ""))
+    .filter((l) => Boolean(l) && !l.includes("->"))
     .slice(0, 200);
 }
 

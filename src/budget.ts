@@ -7,9 +7,12 @@
 // Import direction is one-way: budget.ts → usage.ts (never index.ts), so
 // there is no import cycle (usage.ts never imports budget.ts).
 //
-// Memory model: one Map (killedBySession, ≤50 sessions, LRU refresh on
-// access). Process restart zeroes kill markers AND usage counters (both are
-// in-memory only, no persistence) — see docs/BUDGET.md boundaries.
+// Memory model: two INDEPENDENT Maps — usage counters (≤50 sessions LRU) and
+// kill markers (≤500 sessions LRU, deliberately far larger so usage pressure
+// can never evict a kill: the sticky kill marker is a bypass, always checked
+// FIRST before any usage read). Both are single-process in-memory only:
+// process restart zeroes kill markers AND usage counters (no persistence) —
+// see docs/BUDGET.md boundaries.
 
 import { getUsageStats } from "./usage.js"
 import type { BudgetUnit } from "./usage.js"
@@ -58,7 +61,14 @@ export const DEFAULT_HARD: BudgetTrack = { limit: 200_000, unit: "tokens" }
 
 const MAX_SESSIONS = 50
 
-/** Sessions terminated by the hard track. Value is a marker only (always 1). */
+/**
+ * Kill-marker cap: intentionally far larger than usage (500 vs 50) so the
+ * sticky kill marker survives usage-LRU churn — LRU bypass for safety.
+ * Single-process semantics: restart clears this map (no persistence).
+ */
+const KILLED_MAX_SESSIONS = 500
+
+/** Sessions terminated by the hard track. Value is a marker only (always 1). Independent map — never shares usage eviction. */
 const killedBySession = new Map<string, number>()
 
 function normalizeSessionID(sessionID: string): string {
@@ -105,12 +115,12 @@ export function isKilled(sessionID: string): boolean {
   return touchKilled(normalizeSessionID(sessionID))
 }
 
-/** Mark a session terminated. LRU-capped at 50 sessions (oldest evicted). */
+/** Mark a session terminated. LRU-capped at 500 sessions (oldest evicted). Single-process: restart clears. */
 export function markKilled(sessionID: string): void {
   const id = normalizeSessionID(sessionID)
   if (killedBySession.has(id)) killedBySession.delete(id)
   killedBySession.set(id, 1)
-  while (killedBySession.size > MAX_SESSIONS) {
+  while (killedBySession.size > KILLED_MAX_SESSIONS) {
     const oldest = killedBySession.keys().next().value as string | undefined
     if (oldest === undefined) break
     killedBySession.delete(oldest)
@@ -208,11 +218,11 @@ export function checkHard(hard: BudgetTrack, sessionID: string): HardState {
   }
 }
 
-/** Combined read. checkHard may set the kill marker as a side effect (see above). */
+/** Combined read. Kill is prioritized: checkHard runs FIRST (it may set the kill marker as a side effect, see above). */
 export function getBudgetDualState(cfg: DualBudgetConfig, sessionID: string): DualBudgetState {
   const id = normalizeSessionID(sessionID)
-  const soft = checkSoft(cfg.soft, id)
   const hard = checkHard(cfg.hard, id)
+  const soft = checkSoft(cfg.soft, id)
   return { soft, hard, killed: hard.killed }
 }
 

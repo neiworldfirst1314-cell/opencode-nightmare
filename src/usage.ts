@@ -87,41 +87,178 @@ export function estimateTokens(text: unknown): number {
 export interface ExtractedUsage {
   tokens: number
   usd: number
-  /** True when tokens came from the len/4 estimate fallback instead of a host numeric field. */
+  /**
+   * True when tokens did NOT come from an exact host numeric field:
+   * either the len/4 estimate fallback, or nothing found at all (see
+   * `unknown`). Downstream MUST label such values "~approx", never exact.
+   */
   estimated: boolean
+  /**
+   * True when neither a host numeric token field nor fallback text existed,
+   * so tokens == 0 is a placeholder — NOT a measurement. Downstream must
+   * display it as unknown/~approx, never as an exact 0.
+   */
+  unknown: boolean
 }
 
 /**
- * Align with host `tool.execute.after` event properties (see index.ts ~344-349).
- * Trusted numeric fields, in priority order:
- *   tokens ← p.tokens (number only)
- *   usd    ← p.cost ?? p.usd (number only)
- * Fallback (estimated=true): tokens ← estimateTokens(p.output ?? p.result) when
- * both are strings; otherwise 0. Non-numeric / negative / NaN inputs → 0.
+ * Align with host `tool.execute.after` event properties (OpenCode v2.0.26).
  *
- * Boundary: host numbers are trusted as-is (no validation against ground truth);
- * estimated tokens are a len/4 heuristic and must be labeled as such downstream.
+ * Tri-state parsing per value: number → taken as-is; numeric string →
+ * parsed (floor for tokens); object → dug one level for known subfields
+ * (input/output/reasoning/total/…) so nested `{ input, output }`,
+ * `{ usage: { … } }`, and message/step envelope variants all resolve.
+ * Non-numeric / negative / NaN / unparseable inputs count as "not found",
+ * never as 0-exact.
+ *
+ * Priority: exact host numerics first; then the len/4 estimate fallback
+ * from `output ?? result ?? text ?? content` strings (estimated=true);
+ * otherwise tokens=0 with estimated=true + unknown=true (placeholder).
+ * Host numbers are trusted as-is; estimated tokens are a heuristic and
+ * must be labeled "~approx" downstream.
  */
+function asNonNegInt(v: unknown): number | undefined {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v) || v < 0) return undefined
+    return Math.floor(v)
+  }
+  if (typeof v === "string") {
+    const t = v.trim()
+    if (!t) return undefined
+    const n = Number(t)
+    if (!Number.isFinite(n) || n < 0) return undefined
+    return Math.floor(n)
+  }
+  return undefined
+}
+
+function asNonNegNum(v: unknown): number | undefined {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v) || v < 0) return undefined
+    return v
+  }
+  if (typeof v === "string") {
+    const t = v.trim()
+    if (!t) return undefined
+    const n = Number(t)
+    if (!Number.isFinite(n) || n < 0) return undefined
+    return n
+  }
+  return undefined
+}
+
+/** Total-like keys: when present (numeric or nested), they win outright so parts are never double-counted. */
+const TOTAL_TOKEN_KEYS = ["totalTokens", "total_tokens", "total", "tokens"] as const
+/** Component keys summed only when no total-like key resolved. */
+const PART_TOKEN_KEYS = [
+  "input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "prompt",
+  "output", "outputTokens", "output_tokens", "completionTokens", "completion_tokens", "completion",
+  "reasoning", "reasoningTokens", "reasoning_tokens",
+  "cached", "cacheRead", "cache_read", "cacheCreation", "cache_creation",
+] as const
+/** Envelope keys descended into as a last resort (message/step event variants). */
+const NESTED_HOLDER_KEYS = ["usage", "tokenUsage", "tokens", "message", "step", "data", "payload", "metrics"] as const
+const USD_KEYS = ["cost", "usd", "price", "totalCost", "total_cost", "amount"] as const
+
+function exactTokensIn(value: unknown, depth: number): number | undefined {
+  if (depth < 0) return undefined
+  const direct = asNonNegInt(value)
+  if (direct !== undefined) return direct
+  if (value && typeof value === "object") {
+    if (Array.isArray(value)) {
+      let sum = 0
+      let any = false
+      for (const el of value) {
+        const n = exactTokensIn(el, depth - 1)
+        if (n !== undefined) { sum += n; any = true }
+      }
+      return any ? sum : undefined
+    }
+    const obj = value as Record<string, unknown>
+    for (const k of TOTAL_TOKEN_KEYS) {
+      if (k in obj) {
+        const n = exactTokensIn(obj[k], depth - 1)
+        if (n !== undefined) return n
+      }
+    }
+    let sum = 0
+    let any = false
+    for (const k of PART_TOKEN_KEYS) {
+      if (k in obj) {
+        const n = exactTokensIn(obj[k], depth - 1)
+        if (n !== undefined) { sum += n; any = true }
+      }
+    }
+    if (any) return sum
+    for (const k of NESTED_HOLDER_KEYS) {
+      if (k in obj) {
+        const n = exactTokensIn(obj[k], depth - 1)
+        if (n !== undefined) return n
+      }
+    }
+  }
+  return undefined
+}
+
+function exactUsdIn(value: unknown, depth: number): number | undefined {
+  if (depth < 0) return undefined
+  if (value && typeof value === "object") {
+    if (Array.isArray(value)) {
+      for (const el of value) {
+        const n = exactUsdIn(el, depth - 1)
+        if (n !== undefined) return n
+      }
+      return undefined
+    }
+    const obj = value as Record<string, unknown>
+    for (const k of USD_KEYS) {
+      if (k in obj) {
+        const n = asNonNegNum(obj[k])
+        if (n !== undefined) return n
+      }
+    }
+    for (const k of NESTED_HOLDER_KEYS) {
+      if (k in obj) {
+        const n = exactUsdIn(obj[k], depth - 1)
+        if (n !== undefined) return n
+      }
+    }
+    return undefined
+  }
+  return undefined
+}
+
+function firstTextIn(value: unknown): string | undefined {
+  if (typeof value === "string" && value.length > 0) return value
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>
+    for (const k of ["output", "result", "text", "content"] as const) {
+      if (typeof obj[k] === "string" && (obj[k] as string).length > 0) return obj[k] as string
+    }
+  }
+  return undefined
+}
+
 export function extractUsageFromEvent(
   props: Record<string, unknown>,
 ): ExtractedUsage {
   const p = props ?? {}
-  const rawTokens = (p as { tokens?: unknown }).tokens
-  const rawCost = (p as { cost?: unknown }).cost
-  const rawUsd = (p as { usd?: unknown }).usd
-  let tokens = typeof rawTokens === "number" ? cleanAmount(rawTokens) : 0
-  let estimated = false
-  if (typeof rawTokens !== "number") {
-    const out = (p as { output?: unknown }).output
-    const res = (p as { result?: unknown }).result
-    const text = typeof out === "string" ? out : typeof res === "string" ? res : undefined
-    if (text !== undefined) {
-      tokens = estimateTokens(text)
-      estimated = true
-    }
+  const tokens = exactTokensIn(p, 3)
+  const usdRaw = exactUsdIn(p, 3)
+  const usd = cleanAmount(usdRaw ?? 0)
+  if (tokens !== undefined) return { tokens, usd, estimated: false, unknown: false }
+  const text =
+    firstTextIn((p as { output?: unknown }).output) ??
+    firstTextIn((p as { result?: unknown }).result) ??
+    firstTextIn((p as { text?: unknown }).text) ??
+    firstTextIn((p as { content?: unknown }).content) ??
+    firstTextIn((p as { message?: unknown }).message) ??
+    firstTextIn((p as { step?: unknown }).step)
+  if (text !== undefined) {
+    return { tokens: estimateTokens(text), usd, estimated: true, unknown: false }
   }
-  const costNum = typeof rawCost === "number" ? rawCost : typeof rawUsd === "number" ? rawUsd : 0
-  return { tokens, usd: cleanAmount(costNum), estimated }
+  // Nothing parseable: placeholder 0 that must be shown as unknown/~approx.
+  return { tokens: 0, usd, estimated: true, unknown: true }
 }
 
 /** Incrementally accumulate cost for one session. Never decrements; negatives clamped to 0. */

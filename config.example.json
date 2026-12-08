@@ -1,5 +1,10 @@
 {
   "$schema": "opencode-nightmare config example — copy to nightmare.config.json next to opencode.json, or set NIGHTMARE_CONFIG=/path/to/json",
+  "_notes": {
+    "soft": "参考轨：超限只 console.warn，不阻断任何工具（含 commit）。模型看到 warn 应自行收敛范围。",
+    "hard": "强制轨：超限抛错终止任务 + 粘滞 kill 标记，后续一切工具（含 commit）拒绝。hard 与 soft 同单位时要求 hard>=soft（自动钳制）；不同单位各自独立计数。",
+    "legacy": "旧单轨 { budget: { unit, limit, onExceeded } } 仅兼容：limit→soft+hard 同值；onExceeded:'stop' 保留 hard 阻断；其余（含旧值 confirm，等价于 warn，只告警不阻断）hard 停放于不可达上限。新配置请直接写 soft/hard 双轨。"
+  },
   "budget": {
     "soft": { "limit": 100000, "unit": "tokens" },
     "hard": { "limit": 200000, "unit": "tokens" }

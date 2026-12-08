@@ -22,6 +22,8 @@ Soft reference + hard kill. Pure in-memory, zero runtime deps, no timers, no IO.
 - This lane does **not** touch the legacy single `budget{ unit, limit,
   onExceeded }` path in `index.ts` / `usage.ts`; both can coexist until the
   Orchestrator migrates config. Do not mix them for one session (double warn).
+  Legacy `onExceeded: "confirm"` is soft-only (equivalent to `warn`, never blocks — the host
+  has no confirm interaction); only `"stop"` blocks.
 
 ## 2. Config example
 

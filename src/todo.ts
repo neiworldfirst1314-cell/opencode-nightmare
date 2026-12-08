@@ -31,6 +31,13 @@ export interface TodoList {
   closed: boolean;
   createdAt: number;
   updatedAt: number;
+  /**
+   * Mutation counter, bumped on every create/add/update/setStatus/close/
+   * restore. Callers MUST bind cleared conclusions to this revision:
+   * addItem (or any mutation) bumps it, so a prior cleared verdict whose
+   * revision no longer matches is stale and must not be treated as acceptance.
+   */
+  revision: number;
 }
 
 /** Deep-copy snapshot for fork backup / rollback. JSON-safe. */
@@ -85,7 +92,7 @@ function cloneItem(item: TodoItem): TodoItem {
 }
 
 function cloneList(list: TodoList): TodoList {
-  return { ...list, items: list.items.map(cloneItem) };
+  return { ...list, revision: list.revision ?? 0, items: list.items.map(cloneItem) };
 }
 
 export class TodoMemoryStore {
@@ -135,6 +142,7 @@ export class TodoMemoryStore {
       closed: false,
       createdAt: now,
       updatedAt: now,
+      revision: 0,
     };
     this.lists.delete(key);
     this.lists.set(key, list);
@@ -142,7 +150,7 @@ export class TodoMemoryStore {
     return cloneList(list);
   }
 
-  /** Append one item. Throws on closed list. */
+  /** Append one item. Throws on closed list. Bumps revision: any prior cleared conclusion is stale afterwards. */
   addItem(sessionID: string, title: string): TodoItem {
     const list = this.get(sessionID);
     if (list.closed) throw new Error(`todo: list for session "${list.sessionID}" is closed.`);
@@ -154,6 +162,7 @@ export class TodoMemoryStore {
     };
     list.items.push(item);
     list.updatedAt = item.updatedAt;
+    list.revision += 1;
     return cloneItem(item);
   }
 
@@ -172,12 +181,13 @@ export class TodoMemoryStore {
     if (patch.title !== undefined) item.title = mustTitle(patch.title);
     item.updatedAt = Date.now();
     list.updatedAt = item.updatedAt;
+    list.revision += 1;
     return cloneItem(item);
   }
 
   /**
    * State machine:
-   *   pending -> doing -> done | skipped
+   *   pending -> doing -> done | skipped   (pending -> done is FORBIDDEN: must go through doing)
    *   pending -> skipped  (direct skip allowed, still needs reason)
    *   doing   -> doing    (idempotent no-op)
    *   done/skipped -> *   (terminal, throws)
@@ -200,6 +210,7 @@ export class TodoMemoryStore {
       if (prev !== "doing") throw new Error(`todo: illegal transition ${prev} -> pending (only doing -> pending may reopen).`);
       item.updatedAt = Date.now();
       list.updatedAt = item.updatedAt;
+      list.revision += 1;
       return cloneItem(item);
     }
     if (next === "doing") {
@@ -209,11 +220,12 @@ export class TodoMemoryStore {
       item.status = "doing";
       item.updatedAt = Date.now();
       list.updatedAt = item.updatedAt;
+      list.revision += 1;
       return cloneItem(item);
     }
     if (next === "done") {
-      if (prev !== "doing" && prev !== "pending") {
-        throw new Error(`todo: illegal transition ${prev} -> done.`);
+      if (prev !== "doing") {
+        throw new Error(`todo: illegal transition ${prev} -> done (must go pending -> doing -> done; pending -> done is forbidden).`);
       }
       const evidence = (opts.evidence ?? "").trim();
       if (!evidence) throw new Error(`todo: fail-closed — item "${id}" needs evidence to mark done.`);
@@ -221,6 +233,7 @@ export class TodoMemoryStore {
       item.evidence = evidence;
       item.updatedAt = Date.now();
       list.updatedAt = item.updatedAt;
+      list.revision += 1;
       return cloneItem(item);
     }
     // next === "skipped"
@@ -230,6 +243,7 @@ export class TodoMemoryStore {
     item.evidence = `skipped: ${reason}`;
     item.updatedAt = Date.now();
     list.updatedAt = item.updatedAt;
+    list.revision += 1;
     return cloneItem(item);
   }
 
@@ -264,12 +278,27 @@ export class TodoMemoryStore {
     return list.items.every((i) => i.status === "done" || i.status === "skipped");
   }
 
-  /** Mark the list closed (goal finished or abandoned). Closed lists reject mutations. */
+  /** Mark the list closed (goal finished or abandoned). Closed lists reject mutations. Bumps revision. */
   close(sessionID: string): TodoList {
     const list = this.get(sessionID);
     list.closed = true;
     list.updatedAt = Date.now();
+    list.revision += 1;
     return cloneList(list);
+  }
+
+  /**
+   * Current mutation revision for a session (0 when no list — never throws).
+   * Bind cleared conclusions to this: any mutation (notably addItem) bumps
+   * it, so a conclusion whose revision no longer matches is stale.
+   */
+  revision(sessionID: string): number {
+    const key = (sessionID ?? "").trim();
+    if (!key) return 0;
+    const list = this.lists.get(key);
+    if (!list) return 0;
+    this.touch(key, list);
+    return list.revision ?? 0;
   }
 
   /** Deep-copy snapshot for fork backup. Returns null when no list exists. */
@@ -279,7 +308,7 @@ export class TodoMemoryStore {
     return { ...list, items: list.items.map(cloneItem), snapshottedAt: Date.now() };
   }
 
-  /** Roll back / restore from a snapshot (overwrites current list for that session). */
+  /** Roll back / restore from a snapshot (overwrites current list for that session). Bumps past the snapshot revision so pre-restore conclusions stay stale. */
   restore(snapshot: TodoSnapshot): TodoList {
     if (!snapshot || typeof snapshot.sessionID !== "string") {
       throw new Error("todo: invalid snapshot.");
@@ -292,6 +321,7 @@ export class TodoMemoryStore {
       closed: snapshot.closed,
       createdAt: snapshot.createdAt,
       updatedAt: Date.now(),
+      revision: (snapshot.revision ?? 0) + 1,
     };
     this.lists.delete(key);
     this.lists.set(key, list);

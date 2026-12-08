@@ -36,6 +36,10 @@ decrements; negatives are clamped to 0.
 - `incCompact(sessionID): number` — call **only after** the host compact promise
   resolves. Never call on the `action=ask` / missing-API fallback prompt path
   and never in a `catch` block. Failed compacts must not count.
+- Compact failure handling is log-only: the `catch` branch does
+  `console.warn((e as Error).message)` and never escalates to a human-confirm
+  interaction (the host exposes no confirm UI; the fallback prompt text that
+  contains "please confirm" is advisory copy only, not a blocking gate).
 - `getCompactCount(sessionID): number` — read-only.
 
 ## confirm-semantics fix

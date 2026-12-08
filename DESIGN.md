@@ -15,7 +15,11 @@ opencode-nightmare/
   config.example.json   # 配置示例
   DESIGN.md / README.md
 ```
-- 加载：`opencode.json` → `"plugin": ["file:///path/to/opencode-nightmare/src/index.ts"]`；**不需要 plugin.json**；不依赖 oh-my-opencode-slim。
+- 加载：项目 `opencode.json` → `"plugins": ["file:///path/to/opencode-nightmare/src/index.ts"]`
+  （opencode v2.0.26 现行键为 `plugins`；旧键 `plugin` 已 deprecated 但仍可用）。
+  全局生效则加进 `~/.config/opencode/opencode.json` 的 `plugins` 数组
+ （当前该数组仅有 omo slim 与 quota，未含 nightmare）；
+  **不需要 plugin.json**；不依赖 oh-my-opencode-slim。
 
 ## 3. 流程
 ```
@@ -24,7 +28,7 @@ tool.execute.before → assertNotKilled（已 kill 直接拒绝一切，含 comm
                     → disabledTools? 拒绝并说明
                     → contextRatio? force→maybeCompact / warn→提示
 tool.execute.after  → recordUsage(sessionID, tokens|estimate, usd) → hard 复查超限则打粘滞标记 + warn
-只读工具            → git status/diff/log · file_list/read · session_list/read（限本会话+脱敏） · commit_preview · sidebar（soft 轨 used 只读视图） · branch_list · repo_read · ci_preview · todo_list
+只读工具            → git status/diff/log · file_list/read · session_list/read（限本会话+脱敏） · commit_preview · sidebar（自定义工具返回 JSON 视图：settings/todo/tokens/compacts，非 omo 右侧栏原生渲染；soft 轨 used 只读） · branch_list · repo_read · ci_preview · todo_list
 验收/测试            → assess（todolist 清空触发；fix 只记录不自启 agent，上限 2 轮） · testflight（typecheck/smoke/dry-run/security-grep，只读+执行测试）
 todo 写工具          → todo_create/add/status/close（fail-closed：done 要 evidence，skipped 要 reason） · todo_fork/rollback（内存快照/回滚，usage 只增不减）
 写工具               → branch_create / repo_write / ci_apply（一律 confirm:true + 私库 isPrivate 校验 + 审计；凭证只走 env）
@@ -42,8 +46,8 @@ refineAfterAccept?: boolean     // 默认 false；验收通过且预算足时做
 repo: { maxFiles, maxBytes, maxDepth }
 ```
 解析顺序：显式参数 > `NIGHTMARE_CONFIG` 文件 > `./nightmare.config.json` > `NIGHTMARE_*` 环境变量 > 默认值。
-旧单轨 `{ budget: { unit, limit, onExceeded } }` 兼容：`limit`→soft+hard 同值；`onExceeded:"stop"` 保留 hard 阻断，
-其余（warn/confirm/缺失）只走 soft 语义（hard 停放于不可达上限）。任一来源提供 `soft`/`hard` 对象即按新式解析。
+旧单轨 `{ budget: { unit, limit, onExceeded } }` 仅兼容（非 canonical）：`limit`→soft+hard 同值；`onExceeded:"stop"` 保留 hard 阻断，
+其余（warn/confirm/缺失）只走 soft 语义（hard 停放于不可达上限；旧值 `confirm` 等价于 `warn`，只告警永不阻断——宿主无 confirm 交互）。任一来源提供 `soft`/`hard` 对象即按新式解析。
 
 ## 5. 决策矩阵
 | 场景 | 行为 |
@@ -53,8 +57,8 @@ repo: { maxFiles, maxBytes, maxDepth }
 | soft 轨超限 | `console.warn` 参考放行，永不阻断 |
 | 工具在 `disabledTools` | `before` 抛错 `nightmare: tool "X" is disabled…`，不执行 |
 | context ≥ warnAt | warn 提示收敛范围 |
-| context ≥ forceAt + action=compact + 宿主有 `client.session.compact` | 调宿主 compact |
-| context ≥ forceAt + action=ask 或宿主无 compact | 降级提示语，不自动动作 |
+| context ≥ forceAt + action=compact + 宿主有 `client.session.compact` | 调宿主 compact（成功才计数；失败只记日志，不转人工确认） |
+| context ≥ forceAt + action=ask 或宿主无 compact | 降级提示语，不自动动作（提示文本含"请确认"字样仅为建议文案，无宿主 confirm 交互） |
 | 写入/提交请求（默认） | 仅 `commit_preview`（status+diffstat），不提交 |
 | `autoCommit:true` + 门槛通过 | `nightmare_commit` 允许提交；空 message 拒绝 |
 
