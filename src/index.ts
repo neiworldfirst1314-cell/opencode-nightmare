@@ -4,8 +4,7 @@
 // Single-entry wiring: usage counters (./usage.js), sidebar view (./omo.js) and
 // repo/branch/CI ops (./repoOps.js) are imported here; sibling modules never
 // import runtime values back (they use `import type` only) so there is no cycle.
-// @ts-ignore - peer provided by OpenCode host at runtime
-import type { Plugin } from "@opencode-ai/plugin"
+import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
 import { promises as fs } from "node:fs"
 import * as path from "node:path"
@@ -293,6 +292,17 @@ export interface CompactResult { text: string; compacted: boolean }
 
 /** v2 SDK shape first ({ path: { id } }), legacy shape ({ sessionID }) as fallback. */
 async function callSessionCompact(host: unknown, sessionID: string): Promise<void> {
+  const modern = (host as { session?: { compact?: (a?: unknown) => Promise<unknown> } } | null)?.session
+  if (modern && typeof modern.compact === "function") {
+    let lastErr: unknown = null
+    for (const arg of [{ sessionID }, { path: { id: sessionID } }]) {
+      try {
+        await modern.compact(arg as never)
+        return
+      } catch (e) { lastErr = e }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error("nightmare: host session.compact failed in all shapes.")
+  }
   const session = (host as { client?: { session?: { compact?: (a?: unknown) => Promise<unknown> } } } | null)?.client?.session
   const fn = session?.compact
   if (typeof fn !== "function") throw new Error("nightmare: host session.compact unavailable.")
@@ -638,10 +648,10 @@ function numArg(v: unknown, fb: number): number {
   return Number.isFinite(n) ? n : fb
 }
 
-const NightmarePlugin: Plugin = async (host: unknown) => {
+async function buildNightmare(host: unknown, instanceDir: string) {
   const cfg = await loadConfig()
   const dirOf = (ctxDir?: string) =>
-    (host as { directory?: string })?.directory ?? ctxDir ?? process.cwd()
+    ctxDir ?? (host as { directory?: string })?.directory ?? instanceDir ?? process.cwd()
   // Assesser config: explicit NightmareConfig value wins; otherwise env/default
   // via resolveAssesserConfig (NIGHTMARE_REFINE_AFTER_ACCEPT).
   const assesserCfg = resolveAssesserConfig(
@@ -1083,12 +1093,7 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
     }
   }
 
-  return {
-    // Gate 1: denylist-first (both modes, full cannot bypass) → killed-first
-    // → hard-throw → soft-warn → disabled-tools → sandbox-advisory, all BEFORE execution.
-    // Gate 2: usage is accumulated AFTER execution, then hard is re-checked to
-    // arm the sticky kill marker (next before-gate refuses without one extra tool).
-    event: async ({ event }: { event: { type: string; properties?: Record<string, unknown> } }) => {
+  const onEvent = async ({ event }: { event: { type: string; properties?: Record<string, unknown> } }) => {
       const p = event.properties ?? {}
       const toolName = strArg(p.tool ?? p.name)
       if (event.type === "tool.execute.before") {
@@ -1163,10 +1168,69 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
           } catch { /* auto-collect must never break the after-gate */ }
         }
       }
-    },
-    tool: tools,
   }
+
+  return { tools, onEvent }
 }
 
-export default NightmarePlugin
-export { NightmarePlugin }
+function asRecord(v: unknown): Record<string, unknown> {
+  return (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, unknown>
+}
+
+function safeJson(v: unknown, cap = 8192): string {
+  try {
+    const s = typeof v === "string" ? v : JSON.stringify(v)
+    return (s ?? "").slice(0, cap)
+  } catch { return "" }
+}
+
+function toToolResult(out: unknown): { content: string } {
+  if (typeof out === "string") return { content: out }
+  if (out && typeof out === "object" && ("content" in out || "output" in out)) {
+    const r = out as { content?: unknown; output?: unknown }
+    if (typeof r.content === "string") return { content: r.content }
+    return { content: safeJson(r.content ?? r.output) }
+  }
+  return { content: safeJson(out) }
+}
+
+export default Plugin.define({
+  id: "opencode-nightmare",
+  async setup(ctx) {
+    const instanceDir = ctx.location.directory
+    const built = await buildNightmare(ctx, instanceDir)
+    await ctx.tool.transform((editor) => {
+      for (const [name, def] of Object.entries(built.tools)) {
+        editor.add({
+          name,
+          description: def.description,
+          input: def.args,
+          execute: async (input, context) => toToolResult(
+            await def.execute(asRecord(input), { directory: instanceDir, sessionID: context.sessionID }),
+          ),
+        })
+      }
+    })
+    await ctx.tool.hook("execute.before", (event) =>
+      built.onEvent({
+        event: {
+          type: "tool.execute.before",
+          properties: { tool: event.tool, name: event.tool, sessionID: event.sessionID, ...asRecord(event.input) },
+        },
+      }),
+    )
+    await ctx.tool.hook("execute.after", (event) => {
+      const outText = event.status === "completed"
+        ? safeJson((event.result as { content?: unknown }).content ?? event.result)
+        : safeJson((event.error as { message?: unknown }).message ?? event.error)
+      return built.onEvent({
+        event: {
+          type: "tool.execute.after",
+          properties: { tool: event.tool, name: event.tool, sessionID: event.sessionID, output: outText, result: outText, input: safeJson(event.input) },
+        },
+      })
+    })
+  },
+})
+
+export { buildNightmare }
