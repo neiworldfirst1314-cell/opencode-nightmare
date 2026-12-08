@@ -376,3 +376,461 @@ export const PIPELINE_WIRING_NOTE =
 // 引用检查（type-only，无运行时影响）：保证跨模块机读结构一致。
 export type { AssesserFinding as PipelineFinding, AssesserVerdict as PipelineVerdict };
 export type { TestflightReport as PipelineTestReport };
+
+// ---------------------------------------------------------------- /run_nightmare 标准工作流（纯数据层）
+//
+// 用户已确认流程（本文件只追加本节 + 新建 docs/RUN_NIGHTMARE.md；接线由 Orchestrator 合入 index.ts）：
+//   1. 用户输入 /run_nightmare → 先 fork 备份当前会话（复用 forkSession：
+//      todo 快照 + usage 快照语义，快照点在需求输入之前 → startRun / openRun）。
+//   2. 用户输入需求 → 管线输出“接收提示”（buildAcceptPrompt 系统提示词模板：
+//      要求产出 todo list + 最终期待成果 expectedOutcome 文本，二者绑定同一 runID
+//      → acceptRequirement 做绑定校验）。
+//   3. AI 正常工作：budget（soft 参考 / hard 强制）+ context 阈值门持续生效
+//      （复用 index.ts 既有 dualProbe / checkContext，本模块不自造计数；
+//      充足性判定只看 hard 轨 → isRunBudgetSufficient）。
+//   4. todo 首次 isCleared → 触发 Assesser 对比（shouldTriggerRunAssess /
+//      markRunAssessing）：实际成果 vs expectedOutcome；compare 结构
+//      { match, gaps[] } 由模型填写，本模块只做数据搬运（cleanRunCompare）+
+//      hard 轨预算判定（decideRunAfterCompare）。
+//   5. 预算充足（hard 轨）且有 gaps → fix/细化轮（沿用 MAX_FIX_ROUNDS=2，
+//      applyRunDecision → fixing → resumeRunWork 回 working）；
+//      预算用尽或 compare 通过 → 终态（done / stopped）。
+//      终态报告 { runID, pass, rounds, budgetUsed } 机读（buildRunReport）。
+//   6. 全程纯数据层：不调模型、不起 agent，无定时器、无 IO；
+//      仅 import type（本文件既有三项），无新增运行时依赖、无循环。
+//      RunRecord 持久化由调用方持有（index.ts 侧与 forkBySession 同类 Map），
+//      本节函数全纯（含 createRunNightmareTool：状态经 args 进出，闭包内无全局缓存）。
+
+/** run 状态机：forked → working → assessing → fixing → working … → done / stopped（终态）。 */
+export type RunStage = "forked" | "working" | "assessing" | "fixing" | "done" | "stopped";
+
+/**
+ * 一次 /run_nightmare 运行台账（JSON-safe，调用方持久化）。
+ * todo.ts TodoList 无 metadata 字段，故 runID 绑定走双轨：
+ *   (a) todo objective 前缀约定 `[run:<runID>]`（acceptRequirement 强制校验含 runID）；
+ *   (b) 本记录侧存 requirement / expectedOutcome / intakeRevision（revision 防 stale，见 isRunConclusionStale）。
+ */
+export interface RunRecord {
+  runID: string;
+  sessionID: string;
+  stage: RunStage;
+  /** fork 快照（startRun 时点 = 需求输入之前，复用 forkSession 语义）。 */
+  fork: SessionFork;
+  requirement: string | null;
+  expectedOutcome: string | null;
+  todoObjective: string | null;
+  /** accept 时的 todo revision（null = 未绑定；见 todo.ts revision 语义）。 */
+  intakeRevision: number | null;
+  /** 已用 fix/细化轮次（沿用 MAX_FIX_ROUNDS=2 上限）。 */
+  rounds: number;
+  /** 本轮 cleared 是否已触发过 assess（true 后不再重复触发；resumeRunWork 重置）。 */
+  assessed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 模型填写的验收对比（实际成果 vs expectedOutcome）：match=true 即通过。 */
+export interface RunCompare {
+  match: boolean;
+  gaps: string[];
+}
+
+/** 终态机读报告。budgetUsed 由调用方从 dualProbe 读数注入（本模块不读计数器）。 */
+export interface RunFinalReport {
+  runID: string;
+  pass: boolean;
+  rounds: number;
+  budgetUsed: number;
+}
+
+/** dualProbe 读数形状（index.ts dualProbeVerdict 产物，复用既有计数，不自造）。 */
+export interface RunBudgetProbe {
+  verdict: "ok" | "warn" | "stop";
+  used: number;
+}
+
+export interface RunAssessDecision {
+  next: "fixing" | "done" | "stopped";
+  /** fixing 时恒为 false（未通过、继续返工）；终态才有验收意义。 */
+  pass: boolean;
+  reason: string;
+}
+
+/** runID 长度上限（字符）。 */
+export const RUN_ID_MAX = 64;
+/** requirement / expectedOutcome 文本上限（字符，与 createPipelineTask 需求截断对齐）。 */
+export const RUN_TEXT_MAX = 2000;
+/** gaps 清单上限（条，低内存 guard，超出截断）。 */
+export const RUN_GAPS_MAX = 20;
+/** 单条 gap 上限（字符，与 finding detail 截断对齐）。 */
+export const RUN_GAP_MAX = 500;
+
+let runCounter = 0;
+
+/** 生成 runID（内存计数 + 时间 + 随机，与 todo.ts nextId 同风格，零依赖）。 */
+export function createRunID(): string {
+  runCounter = (runCounter + 1) % 0xffffff;
+  const rand = Math.floor(Math.random() * 0xffffff).toString(36);
+  return `run_${Date.now().toString(36)}_${runCounter.toString(36)}${rand}`.slice(0, RUN_ID_MAX);
+}
+
+function cleanRunID(v: unknown): string {
+  const s = typeof v === "string" ? v.trim() : "";
+  return (s ? s : createRunID()).slice(0, RUN_ID_MAX);
+}
+
+function assertRunRecord(run: unknown): asserts run is RunRecord {
+  const r = run as RunRecord;
+  if (
+    !r || typeof r.runID !== "string" || !r.runID ||
+    typeof r.sessionID !== "string" || typeof r.stage !== "string" ||
+    !r.fork || typeof r.fork !== "object"
+  ) {
+    throw new Error("nightmare run: invalid RunRecord (must come from nightmare_run start/accept).");
+  }
+}
+
+/**
+ * 建 run（fork 点 = 需求输入之前）。
+ * 用法：/run_nightmare 到达瞬间调用，此时用户需求尚未输入，快照为“干净现场”。
+ */
+export function startRun(
+  sessionID: string,
+  usage: UsageStats,
+  todos: TodoSnapshot[],
+  configJson: string,
+  runID?: string,
+): RunRecord {
+  return openRun(sessionID, forkSession(sessionID, usage, todos, configJson), runID);
+}
+
+/** 建 run（fork 由调用方注入：index.ts 侧传 forkTodoSession(cfg, sid) 产物，复用既有 todo/usage 快照）。 */
+export function openRun(sessionID: string, fork: SessionFork, runID?: string): RunRecord {
+  const sid = typeof sessionID === "string" && sessionID ? sessionID : "default";
+  const now = new Date().toISOString();
+  return {
+    runID: cleanRunID(runID),
+    sessionID: sid,
+    stage: "forked",
+    fork,
+    requirement: null,
+    expectedOutcome: null,
+    todoObjective: null,
+    intakeRevision: null,
+    rounds: 0,
+    assessed: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+/**
+ * “接收提示”：给接需求 AI 的系统提示词模板。
+ * 要求产出 todo list + 最终期待成果 expectedOutcome 文本，二者绑定同一 runID
+ * （todo objective 必须以 `[run:<runID>]` 开头，acceptRequirement 会校验）。
+ */
+export function buildAcceptPrompt(runID: string): string {
+  const id = cleanRunID(runID);
+  return [
+    `nightmare /run_nightmare 接收提示（runID=${id}）：`,
+    `1. 把用户需求拆成 todo list（nightmare_todo_create）：objective 必须以 "[run:${id}]" 开头，后接需求一句话；items 为可执行步骤。`,
+    `2. 同时输出“最终期待成果”expectedOutcome 文本（验收对照基准：做完后逐项核对），与 todo list 绑定同一 runID=${id}，经 nightmare_run accept 登记。`,
+    `3. 工作中 budget（soft 参考不阻断 / hard 强制终止）与 context 阈值门持续生效；todo 全部 done/skipped 后自动触发验收对比。`,
+    `4. 验收时如实填写 compare { match, gaps[] }：实际成果与 expectedOutcome 逐项对照，有差距则 match=false 并列出 gaps，不得虚报通过。`,
+  ].join("\n");
+}
+
+/**
+ * 登记需求：绑定 requirement + expectedOutcome + todoObjective（三者同一 runID）。
+ * 仅 stage=forked 可接受；todoObjective 必须包含 runID（fail-closed，否则验收无法对齐）。
+ * todoRevision 建议传 defaultTodoStore.revision(sid)（后续 addItem 等 mutation 会 bump，供 isRunConclusionStale 判过期）。
+ */
+export function acceptRequirement(
+  run: RunRecord,
+  requirement: string,
+  expectedOutcome: string,
+  todoObjective: string,
+  todoRevision?: number,
+): RunRecord {
+  assertRunRecord(run);
+  if (run.stage !== "forked") {
+    throw new Error(`nightmare run: accept requires stage forked (current: ${run.stage}).`);
+  }
+  const req = typeof requirement === "string" ? requirement.trim() : "";
+  if (!req) throw new Error("nightmare run: requirement must not be empty.");
+  const out = typeof expectedOutcome === "string" ? expectedOutcome.trim() : "";
+  if (!out) throw new Error("nightmare run: expectedOutcome must not be empty.");
+  const obj = typeof todoObjective === "string" ? todoObjective.trim() : "";
+  if (!obj) throw new Error("nightmare run: todoObjective must not be empty.");
+  if (!obj.includes(run.runID)) {
+    throw new Error(`nightmare run: todoObjective 必须包含 runID "${run.runID}"（形如 [run:...] 前缀），否则验收无法对齐。`);
+  }
+  const rev = typeof todoRevision === "number" && Number.isInteger(todoRevision) && todoRevision >= 0
+    ? todoRevision
+    : null;
+  return {
+    ...run,
+    stage: "working",
+    requirement: req.slice(0, RUN_TEXT_MAX),
+    expectedOutcome: out.slice(0, RUN_TEXT_MAX),
+    todoObjective: obj.slice(0, 500),
+    intakeRevision: rev,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * todo 首次 isCleared 才触发 assess：cleared 且本轮未触发过（assessed=false），
+ * 且 stage 为 working/fixing。fix 轮回 working 后 assessed 已重置，可再次触发。
+ */
+export function shouldTriggerRunAssess(cleared: boolean, run: RunRecord): boolean {
+  assertRunRecord(run);
+  if (!cleared || run.assessed) return false;
+  return run.stage === "working" || run.stage === "fixing";
+}
+
+/** 标记进入验收（cleared 触发后、模型填 compare 之前）。 */
+export function markRunAssessing(run: RunRecord): RunRecord {
+  assertRunRecord(run);
+  if (run.stage !== "working" && run.stage !== "fixing") {
+    throw new Error(`nightmare run: markRunAssessing requires stage working/fixing (current: ${run.stage}).`);
+  }
+  return { ...run, stage: "assessing", assessed: true, updatedAt: new Date().toISOString() };
+}
+
+/**
+ * compare 数据搬运（清洗 only，不评判）：
+ * match 严格 === true 才算通过；gaps 截断上限；match=true 时 gaps 强制清空
+ * （通过 verdict 下 gaps 无意义，保持机读一致）。
+ */
+export function cleanRunCompare(raw: { match?: unknown; gaps?: unknown }): RunCompare {
+  const match = (raw as { match?: unknown })?.match === true;
+  const list = Array.isArray((raw as { gaps?: unknown })?.gaps)
+    ? ((raw as { gaps?: unknown }).gaps as unknown[])
+    : [];
+  const gaps = match
+    ? []
+    : list
+      .filter((g): g is string => typeof g === "string")
+      .map((g) => g.trim())
+      .filter((g) => g.length > 0)
+      .slice(0, RUN_GAPS_MAX)
+      .map((g) => g.slice(0, RUN_GAP_MAX));
+  return { match, gaps };
+}
+
+/**
+ * 预算充足性判定（hard 轨 only，复用 dualProbe 读数）：
+ * 仅 verdict === "stop"（hard 超限）视为用尽；"warn"（soft 超限）是参考，
+ * 永不阻断返工/细化。探针异常 → 保守返回 false。
+ */
+export function isRunBudgetSufficient(probe: RunBudgetProbe): boolean {
+  try {
+    return (probe as RunBudgetProbe)?.verdict !== "stop";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * compare 后决策（纯数据搬运 + hard 轨预算判定）：
+ * - match=true → done（pass）。
+ * - match=false 但 gaps 为空 → stopped（compare 自相矛盾：请模型补齐 gaps 后重报，本轮不计返工）。
+ * - 有 gaps + hard 预算充足 + 轮次未尽 → fixing（返工，沿用 MAX_FIX_ROUNDS=2）。
+ * - 有 gaps +（预算用尽 / 超轮）→ stopped（如实上报）。
+ */
+export function decideRunAfterCompare(
+  compare: RunCompare,
+  budgetSufficientHard: boolean,
+  roundsUsed: number,
+): RunAssessDecision {
+  const used = Number.isInteger(roundsUsed) && (roundsUsed as number) > 0 ? (roundsUsed as number) : 0;
+  const gaps = Array.isArray(compare?.gaps) ? compare.gaps : [];
+  const match = compare?.match === true;
+  if (match) {
+    return { next: "done", pass: true, reason: "run assess 通过（实际成果与 expectedOutcome 一致）：终态 done。" };
+  }
+  if (gaps.length === 0) {
+    return {
+      next: "stopped",
+      pass: false,
+      reason: "run assess 自相矛盾（match=false 但 gaps 为空）：请模型补齐 gaps 后重报，本轮不计返工，终态 stopped 待人工复核。",
+    };
+  }
+  if (budgetSufficientHard && used < MAX_FIX_ROUNDS) {
+    return {
+      next: "fixing",
+      pass: false,
+      reason: `run assess 未通过（${gaps.length} 项 gaps，hard 预算充足）：进入 fix/细化轮（第 ${used + 1}/${MAX_FIX_ROUNDS} 轮）。`,
+    };
+  }
+  return {
+    next: "stopped",
+    pass: false,
+    reason: budgetSufficientHard
+      ? `run assess 未通过但返工轮次已用尽（${used}/${MAX_FIX_ROUNDS}）：如实上报停止。`
+      : "run assess 未通过且 hard 预算用尽：如实上报停止，不再返工。",
+  };
+}
+
+/** 落子决策：assessing → fixing（rounds+1）/ done / stopped。 */
+export function applyRunDecision(run: RunRecord, decision: RunAssessDecision): RunRecord {
+  assertRunRecord(run);
+  if (run.stage !== "assessing") {
+    throw new Error(`nightmare run: applyRunDecision requires stage assessing (current: ${run.stage}).`);
+  }
+  if (decision.next !== "fixing" && decision.next !== "done" && decision.next !== "stopped") {
+    throw new Error(`nightmare run: illegal decision next "${String((decision as { next?: unknown })?.next).slice(0, 32)}".`);
+  }
+  return {
+    ...run,
+    stage: decision.next,
+    rounds: decision.next === "fixing" ? run.rounds + 1 : run.rounds,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/** fix 工作开始：fixing → working，并重置 assessed（下一次 cleared 可再次触发 assess）。 */
+export function resumeRunWork(run: RunRecord): RunRecord {
+  assertRunRecord(run);
+  if (run.stage !== "fixing") {
+    throw new Error(`nightmare run: resumeRunWork requires stage fixing (current: ${run.stage}).`);
+  }
+  return { ...run, stage: "working", assessed: false, updatedAt: new Date().toISOString() };
+}
+
+/**
+ * 结论过期判定（复用 todo.ts revision 语义）：
+ * intake 后任何 mutation（addItem/update/setStatus/close/restore）都会 bump revision，
+ * currentRevision !== intakeRevision 即视为之前 cleared 结论已过期。
+ * intakeRevision 为 null（未绑定）时无法判定 → 返回 false。
+ */
+export function isRunConclusionStale(run: RunRecord, currentRevision: number): boolean {
+  assertRunRecord(run);
+  if (run.intakeRevision === null || run.intakeRevision === undefined) return false;
+  return currentRevision !== run.intakeRevision;
+}
+
+/** 终态机读报告 { runID, pass, rounds, budgetUsed }（仅 done/stopped 可出报告）。 */
+export function buildRunReport(run: RunRecord, pass: boolean, budgetUsed: number): RunFinalReport {
+  assertRunRecord(run);
+  if (run.stage !== "done" && run.stage !== "stopped") {
+    throw new Error(`nightmare run: report requires terminal stage done/stopped (current: ${run.stage}).`);
+  }
+  const used = typeof budgetUsed === "number" && Number.isFinite(budgetUsed) && budgetUsed > 0
+    ? Math.floor(budgetUsed)
+    : 0;
+  return { runID: run.runID, pass: pass === true, rounds: run.rounds, budgetUsed: used };
+}
+
+/** run 阶段推进表（assessing 的出口由 decideRunAfterCompare 决定，此处只给默认后继）。 */
+export function nextRunStage(stage: RunStage): RunStage {
+  switch (stage) {
+    case "forked": return "working";
+    case "working": return "assessing";
+    case "fixing": return "working";
+    case "assessing": return "assessing"; // 必须经 decideRunAfterCompare 分叉，不得直走
+    case "done":
+    case "stopped":
+      return stage; // 终态
+  }
+}
+
+// ---------------------------------------------------------------- run 工具工厂（Orchestrator 粘贴接线用，本模块不自注册）
+
+export interface RunNightmareDeps {
+  /** 会话 fork（index.ts 侧注入：(sid) => forkTodoSession(cfg, sid)，复用既有快照语义）。 */
+  fork: (sessionID: string) => SessionFork;
+  /** 预算探针（index.ts 侧注入：(sid) => dualProbeVerdict(cfg, sid)，复用既有计数）。 */
+  probe: (sessionID: string) => RunBudgetProbe;
+  /** todo revision 读取（可选；注入：(sid) => defaultTodoStore.revision(sid)，用于 stale 判定）。 */
+  revision?: (sessionID: string) => number;
+}
+
+export interface RunNightmareToolDef {
+  description: string;
+  args: { type: "object"; properties: Record<string, unknown>; required?: string[] };
+  execute: (args: Record<string, unknown>, ctx: { directory?: string; sessionID?: string }) => Promise<unknown>;
+}
+
+function runStr(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+/**
+ * 生成 nightmare_run 工具定义：纯数据台账 ops（不调模型、不起 agent）。
+ * 状态经 args 进出（run 对象透传），调用方（index.ts）持持久化 Map；闭包内无全局缓存。
+ * ops：start（fork+建run+返回接收提示）/ accept（绑定需求三件套）/
+ *   compare（模型填 match/gaps：搬运 + hard 预算判定 + 落子）/
+ *   resume（fix 后回 working）/ report（终态机读报告）。
+ */
+export function createRunNightmareTool(deps: RunNightmareDeps): RunNightmareToolDef {
+  if (!deps || typeof deps.fork !== "function" || typeof deps.probe !== "function") {
+    throw new Error("nightmare run: deps.fork / deps.probe are required.");
+  }
+  return {
+    description: "run_nightmare 数据台账：start 建run并返回接收提示 / accept 绑定需求+expectedOutcome+todo / compare 登记模型对比并判定去向 / resume fix后回工作态 / report 终态机读报告。不调模型、不起agent。",
+    args: {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["start", "accept", "compare", "resume", "report"] },
+        run: { type: "object" },
+        requirement: { type: "string" },
+        expectedOutcome: { type: "string" },
+        todoObjective: { type: "string" },
+        match: { type: "boolean" },
+        gaps: { type: "array", items: { type: "string" } },
+        pass: { type: "boolean" },
+      },
+      required: ["op"],
+    },
+    execute: async (a, ctx) => {
+      const sid = typeof ctx?.sessionID === "string" && ctx.sessionID ? ctx.sessionID : "default";
+      const op = (a as { op?: unknown }).op;
+      if (op === "start") {
+        const run = openRun(sid, deps.fork(sid));
+        return { run, acceptPrompt: buildAcceptPrompt(run.runID) };
+      }
+      const run = (a as { run?: unknown }).run as RunRecord;
+      assertRunRecord(run);
+      if (run.sessionID !== sid) {
+        throw new Error(`nightmare run: run.sessionID "${run.sessionID}" 与当前会话 "${sid}" 不一致，拒绝跨会话操作。`);
+      }
+      if (op === "accept") {
+        const rev = typeof deps.revision === "function" ? deps.revision(sid) : undefined;
+        return {
+          run: acceptRequirement(run, runStr(a.requirement), runStr(a.expectedOutcome), runStr(a.todoObjective), rev),
+        };
+      }
+      if (op === "compare") {
+        const marked = run.stage === "assessing" ? run : markRunAssessing(run);
+        const compare = cleanRunCompare({
+          match: (a as { match?: unknown }).match,
+          gaps: (a as { gaps?: unknown }).gaps,
+        });
+        const probe = deps.probe(sid);
+        const decision = decideRunAfterCompare(compare, isRunBudgetSufficient(probe), marked.rounds);
+        const rev = typeof deps.revision === "function" ? deps.revision(sid) : null;
+        return {
+          run: applyRunDecision(marked, decision),
+          compare,
+          decision,
+          budget: probe,
+          stale: typeof rev === "number" ? isRunConclusionStale(run, rev) : false,
+        };
+      }
+      if (op === "resume") {
+        return { run: resumeRunWork(run) };
+      }
+      if (op === "report") {
+        const probe = deps.probe(sid);
+        return { report: buildRunReport(run, (a as { pass?: unknown }).pass === true, probe.used) };
+      }
+      throw new Error(`nightmare run: unknown op "${String(op).slice(0, 32)}" (start|accept|compare|resume|report).`);
+    },
+  };
+}
+
+// ---------------------------------------------------------------- 接线说明（Orchestrator 合入 src/index.ts，见 docs/RUN_NIGHTMARE.md）
+export const RUN_NIGHTMARE_WIRING_NOTE =
+  "Orchestrator 合入点：src/index.ts tools 表追加 nightmare_run（createRunNightmareTool 产物，fork 注入 forkTodoSession、probe 注入 dualProbeVerdict、revision 注入 defaultTodoStore.revision）；RunRecord 由 index.ts 侧 Map 持久化（与 forkBySession 同模式）；todo 清空事件处经 shouldTriggerRunAssess 分流到 nightmare_assess/compare。门控复用既有 disabledTools/budget，不另起。";

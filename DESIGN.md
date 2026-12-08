@@ -34,6 +34,7 @@ tool.execute.after  → recordUsage(sessionID, tokens|estimate, usd) → hard �
 验收/测试            → assess（todolist 清空触发；fix 只记录不自启 agent，上限 2 轮） · testflight（typecheck/smoke/dry-run/security-grep，只读+执行测试）
 todo 写工具          → todo_create/add/status/close（fail-closed：done 要 evidence，skipped 要 reason） · todo_fork/rollback（内存快照/回滚，usage 只增不减）
 画像工具             → persona_get/set（10k 上限，超限拒绝+精简提示） · prefs_get/append/merge（15k 上限） · profile_distill（collect/pending/clear；after 门自动 collect 可关） · mirror（画像总结 plan/apply，写经 setPersona/mergePrefs 受控回写）
+流程台账+时钟        → run（start/accept/compare/resume/report 纯数据台账；todo 清空 run 内走 needs-assess，非 run 沿旧自动验收） · clock_set/get/clear（Date.now 存 deadline，查询现算；覆盖写需 confirm:true，写走全局 before 门；超时只报告不停任务）
 写工具               → branch_create / repo_write / ci_apply（一律 confirm:true + 私库 isPrivate 校验 + 审计；凭证只走 env）
 提交                → 默认无 commit 工具；autoCommit:true 才注册 nightmare_commit（仅提交已暂存，禁 add -A，拒含密钥暂存），
                       且仍受 before 门（hard kill / disabledTools）约束，工具内不再重复查预算

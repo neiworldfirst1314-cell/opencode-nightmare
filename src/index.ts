@@ -42,9 +42,14 @@ import {
   forkSession,
   restoreFork,
   decideAfterAssess,
+  createRunNightmareTool,
+  shouldTriggerRunAssess,
+  markRunAssessing,
+  isRunConclusionStale,
   MAX_FIX_ROUNDS,
 } from "./agents/pipeline.js"
-import type { SessionFork, RestorePlan } from "./agents/pipeline.js"
+import type { SessionFork, RestorePlan, RunRecord } from "./agents/pipeline.js"
+import { createClockTools } from "./clock.js"
 import { createSidebarTool } from "./omo.js"
 import {
   listBranches,
@@ -505,6 +510,10 @@ export const todoStore: TodoStore = {
 // Fix-round + fork memory (in-memory only, ≤50 sessions LRU, no persistence).
 const fixRoundsBySession = new Map<string, number>()
 const forkBySession = new Map<string, { pipe: SessionFork; todo: TodoForkSnapshot | null }>()
+// /run_nightmare 台账（in-memory only，≤50 sessions LRU，与 forkBySession 同模式，由
+// nightmare_run 各 op 返回的 run 回写；旧结论随 todo revision 失效：新 list/close
+// 删记录，终态 run 在 revision 漂移后于 todo_status 分流处丢弃）。
+const runBySession = new Map<string, RunRecord>()
 
 function touchCappedMap<V>(m: Map<string, V>, key: string, value: V): void {
   if (m.has(key)) m.delete(key)
@@ -856,6 +865,12 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
       (sid, r) => applyMirrorResult(sid, r),
       mirrorCfg,
     ),
+    // ---- run 台账 lane: /run_nightmare 数据台账（start/accept/compare/resume/report 纯数据层，不调模型不起 agent）----
+    nightmare_run: createRunNightmareTool({
+      fork: (sid) => forkTodoSession(cfg, sid), // 复用既有 todo/usage/配置快照
+      probe: (sid) => dualProbeVerdict(cfg, sid), // 复用既有 dualProbe（hard→stop 才阻断）
+      revision: (sid) => defaultTodoStore.revision(sid), // 结论 stale 判定
+    }),
     // ---- todo lane: fail-closed list; setStatus clearing triggers auto-assess ----
     nightmare_todo_create: {
       description: "Create the session goal list (single active list). Forks usage/todo/config into memory first.",
@@ -876,6 +891,8 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
         touchCappedMap(forkBySession, sid, { pipe: fork, todo: preTodo })
         // New list ⇒ prior fix-round accounting is stale.
         fixRoundsBySession.delete(sid)
+        // New list ⇒ new revision lineage: prior run conclusions are stale.
+        runBySession.delete(sid)
         return { list, forked: true, forkNote: fork.note }
       },
     },
@@ -916,7 +933,36 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
           ...(typeof a.reason === "string" ? { reason: a.reason } : {}),
         })
         const cleared = defaultTodoStore.isCleared(sid)
-        return { item, cleared, assess: cleared ? autoAssessIfCleared(cfg, assesserCfg, sid) : null }
+        if (!cleared) return { item, cleared, assess: null }
+        // run 内分流：run 存在且首次 cleared → 标记 assessing 并持久化，结论 needs-assess
+        //（模型随后经 nightmare_run compare 填 { match, gaps[] }，管线只搬运 + hard 轨判定；
+        // 旧 cleared 结论随 revision 失效，此处不判 pass）。
+        const run = runBySession.get(sid)
+        if (run && shouldTriggerRunAssess(cleared, run)) {
+          const marked = markRunAssessing(run)
+          touchCappedMap(runBySession, sid, marked)
+          return {
+            item,
+            cleared,
+            run: marked,
+            assess: {
+              triggered: true,
+              verdict: null,
+              decision: "needs-assess",
+              fixRoundsUsed: getFixRounds(sid),
+              stale: isRunConclusionStale(marked, defaultTodoStore.revision(sid)),
+              reason:
+                `todo cleared at revision ${defaultTodoStore.revision(sid)} — run "${marked.runID}" marked assessing; ` +
+                `call nightmare_run compare with { match, gaps[] } for a real verdict (hard-budget gate decides fix/stop); ` +
+                `prior cleared conclusions are stale after any mutation, never an acceptance pass.`,
+            },
+          }
+        }
+        // 非 run（或 run 已终态/已 assess 且 revision 已漂移）：旧结论失效即丢弃，沿旧自动验收。
+        if (run && isRunConclusionStale(run, defaultTodoStore.revision(sid))) {
+          runBySession.delete(sid)
+        }
+        return { item, cleared, assess: autoAssessIfCleared(cfg, assesserCfg, sid) }
       },
     },
     nightmare_todo_close: {
@@ -927,6 +973,8 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
         const closed = defaultTodoStore.close(sid)
         // List lifecycle ends ⇒ prior fix-round accounting is stale.
         fixRoundsBySession.delete(sid)
+        // List lifecycle ends ⇒ run conclusions bound to its revision are stale.
+        runBySession.delete(sid)
         return closed
       },
     },
@@ -995,6 +1043,21 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
         return buildPersonaDistillInput(getPersona(sid), strArg(a.text), sid)
       },
     },
+  }
+  // ---- 时钟 lane（接线见 docs/CLOCK.md §3；门控复用既有 disabledTools/budget，不另起；写操作走全局 before 门）----
+  Object.assign(tools, createClockTools())
+  // run 台账持久化：nightmare_run 为无状态 args 进出，返回的 run 回写 runBySession
+  // （≤50 LRU），供 nightmare_todo_status 清空分流读取。
+  {
+    const innerRunExecute = tools.nightmare_run.execute.bind(tools.nightmare_run)
+    tools.nightmare_run.execute = async (a, ctx) => {
+      const out = (await innerRunExecute(a, ctx)) as { run?: RunRecord }
+      const sid = sidOf(ctx as { sessionID?: string })
+      if (out && out.run && typeof out.run.runID === "string") {
+        touchCappedMap(runBySession, sid, out.run)
+      }
+      return out
+    }
   }
 
   if (cfg.autoCommit) {
