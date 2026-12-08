@@ -56,6 +56,15 @@ import {
   getGitTokenFromEnv,
 } from "./repoOps.js"
 import type { CiTemplateName } from "./repoOps.js"
+import { getPersona, setPersona, buildPersonaDistillInput } from "./persona.js"
+import {
+  getPrefs,
+  appendPref,
+  mergePrefs,
+  recordExcerpt,
+  pendingDistill,
+  clearExcerpts,
+} from "./preferences.js"
 
 // Re-exported for backward compat (single-entry API surface); impl lives in usage.ts.
 export { recordUsage, estimateTokens }
@@ -74,6 +83,8 @@ export interface NightmareConfig {
   repo: { maxFiles: number; maxBytes: number; maxDepth: number }
   /** 验收通过后是否做一次细化（默认 false；未设置时走 NIGHTMARE_REFINE_AFTER_ACCEPT 环境变量）。 */
   refineAfterAccept?: boolean
+  /** 工具结果文本自动记入偏好片段缓冲（默认 true；失败/超限不抛，静默跳过）。 */
+  profileAutoCollect: boolean
 }
 
 export const DEFAULT_CONFIG: NightmareConfig = {
@@ -81,6 +92,7 @@ export const DEFAULT_CONFIG: NightmareConfig = {
   context: { warnAt: 0.7, forceAt: 0.9, action: "ask" },
   disabledTools: ["question"],
   autoCommit: false,
+  profileAutoCollect: true,
   repo: { maxFiles: 200, maxBytes: 65_536, maxDepth: 5 },
 }
 
@@ -150,6 +162,10 @@ export async function loadConfig(explicit?: Partial<NightmareConfig>): Promise<N
   }
   if (process.env.NIGHTMARE_DISABLED_TOOLS) {
     cfg.disabledTools = process.env.NIGHTMARE_DISABLED_TOOLS.split(",").map((s) => s.trim()).filter(Boolean)
+  }
+  if (process.env.NIGHTMARE_PROFILE_AUTOCOLLECT !== undefined) {
+    const v = process.env.NIGHTMARE_PROFILE_AUTOCOLLECT.trim().toLowerCase()
+    cfg.profileAutoCollect = !(v === "0" || v === "false" || v === "no" || v === "off")
   }
   if (explicit) deepMerge(cfg, explicit)
   // Dual-track budget resolution (new canonical shape).
@@ -834,6 +850,61 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
       args: { type: "object", properties: {} },
       execute: async (_a, ctx) => rollbackTodoSession(sidOf(ctx as { sessionID?: string })),
     },
+    // ---- profile lane: persona + preferences (caps refuse with distill hint; before-gate reused, no local budget check) ----
+    nightmare_persona_get: {
+      description: "Read persona (session override else global).",
+      args: { type: "object", properties: {} },
+      execute: async (_a, ctx) => getPersona(sidOf(ctx as { sessionID?: string })),
+    },
+    nightmare_persona_set: {
+      description: "Overwrite persona for this session (over-limit refused with distill hint, never truncated).",
+      args: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      execute: async (a, ctx) => setPersona(strArg(a.text), sidOf(ctx as { sessionID?: string })),
+    },
+    nightmare_prefs_get: {
+      description: "Read merged preferences (global + session overlay, session keys win).",
+      args: { type: "object", properties: {} },
+      execute: async (_a, ctx) => getPrefs(sidOf(ctx as { sessionID?: string })),
+    },
+    nightmare_prefs_append: {
+      description: "Set one preference key for this session (over-limit refused with distill hint).",
+      args: {
+        type: "object",
+        properties: { key: { type: "string" }, value: { type: "string" } },
+        required: ["key", "value"],
+      },
+      execute: async (a, ctx) => appendPref(strArg(a.key), strArg(a.value), sidOf(ctx as { sessionID?: string })),
+    },
+    nightmare_prefs_merge: {
+      description: "Batch merge preferences for this session (per-key dedup, last wins; over-limit refused).",
+      args: {
+        type: "object",
+        properties: { entries: { type: "object" } },
+        required: ["entries"],
+      },
+      execute: async (a, ctx) =>
+        mergePrefs((a.entries ?? {}) as Record<string, string>, sidOf(ctx as { sessionID?: string })),
+    },
+    nightmare_profile_distill: {
+      description: "Profile distill: op=collect buffers an excerpt; op=pending returns excerpts+profile for model summary; op=clear drops the buffer after merge.",
+      args: {
+        type: "object",
+        properties: {
+          op: { type: "string", enum: ["collect", "pending", "clear"] },
+          text: { type: "string" },
+        },
+        required: ["op"],
+      },
+      execute: async (a, ctx) => {
+        const sid = sidOf(ctx as { sessionID?: string })
+        const op = strArg(a.op)
+        if (op === "collect") return { stored: recordExcerpt(sid, strArg(a.text)) }
+        if (op === "clear") return { cleared: clearExcerpts(sid) }
+        if (op === "pending") return pendingDistill(sid, getPersona(sid))
+        // Persona prompt-build helper (model does the summarizing):
+        return buildPersonaDistillInput(getPersona(sid), strArg(a.text), sid)
+      },
+    },
   }
 
   if (cfg.autoCommit) {
@@ -909,6 +980,22 @@ const NightmarePlugin: Plugin = async (host: unknown) => {
         const hard = checkHard(cfg.budget.hard, sessionID)
         if (hard.exceeded) {
           console.warn(hard.text)
+        }
+        // Profile auto-collect: buffer tool result text as a distill excerpt.
+        // Best-effort only — failures/over-limit never throw. Profile tools'
+        // own outputs are skipped (feedback loop guard).
+        if (cfg.profileAutoCollect && !toolName.startsWith("nightmare_persona") &&
+            !toolName.startsWith("nightmare_prefs") && !toolName.startsWith("nightmare_profile")) {
+          try {
+            if ((p as Record<string, unknown>).error == null &&
+                (p as Record<string, unknown>).success !== false) {
+              const out = (p as Record<string, unknown>).output ??
+                (p as Record<string, unknown>).result ??
+                (p as Record<string, unknown>).text ??
+                (p as Record<string, unknown>).content
+              if (typeof out === "string" && out.trim()) recordExcerpt(sessionID, out)
+            }
+          } catch { /* auto-collect must never break the after-gate */ }
         }
       }
     },

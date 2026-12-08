@@ -40,11 +40,12 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 | `context.warnAt/forceAt/action` | `0.7/0.9/ask` | 接近阈值自判提示；达强制值 `action:compact` 且宿主有 `client.session.compact` 才调宿主 compact，缺失/失败时只记日志降级提示（**不转人工确认**，宿主无 confirm 交互） |
 | `disabledTools` | `["question"]` | 执行前拦截并说明原因 |
 | `autoCommit` | `false` | 默认不提交；`true` 才注册自主提交工具，且不绕过预算/禁用 |
+| `profileAutoCollect` | `true` | 工具结果文本自动记入偏好片段缓冲（`NIGHTMARE_PROFILE_AUTOCOLLECT=0` 可关） |
 | `repo.maxFiles/maxBytes/maxDepth` | `200/65536/5` | 扫描范围上限 |
 
 ## 使用
 
-- 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar`（自定义工具返回 JSON 视图：settings/todo/tokens/compacts 四段，**不是** omo 右侧栏原生渲染） / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`；写工具（需 `confirm:true` 显式授权 + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
+- 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar`（自定义工具返回 JSON 视图：settings/todo/tokens/compacts 四段，**不是** omo 右侧栏原生渲染） / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`；画像工具：`nightmare_persona_get/set` / `nightmare_prefs_get/append/merge` / `nightmare_profile_distill`（collect/pending/clear，超限拒绝+精简提示）；写工具（需 `confirm:true` 显式授权 + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
 - 提交策略：默认只有 `nightmare_commit_preview`（展示 `status`+`diffstat` 供人批准，不提交）；`autoCommit:true` 才出现 `nightmare_commit`。
 - `todoStore`（`list/add/update`，按调用方 session 桥接）为真实现；`setStatus` 清空列表时自动跑验收链（结论只记录，最多 fix 2 轮，不自启新 agent）。
 - 旧单轨配置 `{ budget: { unit, limit, onExceeded } }` 仅作兼容（非 canonical）：`limit`→soft+hard 同值；`onExceeded:"stop"` 保留 hard 阻断；其余值（含旧值 `confirm`，等价于 `warn`，只告警永不阻断——宿主无 confirm 交互）只走 soft 语义（hard 停放于不可达上限）。新配置请直接写双轨 `soft`/`hard`。

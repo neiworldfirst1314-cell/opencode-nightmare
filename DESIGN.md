@@ -31,6 +31,7 @@ tool.execute.after  → recordUsage(sessionID, tokens|estimate, usd) → hard �
 只读工具            → git status/diff/log · file_list/read · session_list/read（限本会话+脱敏） · commit_preview · sidebar（自定义工具返回 JSON 视图：settings/todo/tokens/compacts，非 omo 右侧栏原生渲染；soft 轨 used 只读） · branch_list · repo_read · ci_preview · todo_list
 验收/测试            → assess（todolist 清空触发；fix 只记录不自启 agent，上限 2 轮） · testflight（typecheck/smoke/dry-run/security-grep，只读+执行测试）
 todo 写工具          → todo_create/add/status/close（fail-closed：done 要 evidence，skipped 要 reason） · todo_fork/rollback（内存快照/回滚，usage 只增不减）
+画像工具             → persona_get/set（10k 上限，超限拒绝+精简提示） · prefs_get/append/merge（15k 上限） · profile_distill（collect/pending/clear；after 门自动 collect 可关）
 写工具               → branch_create / repo_write / ci_apply（一律 confirm:true + 私库 isPrivate 校验 + 审计；凭证只走 env）
 提交                → 默认无 commit 工具；autoCommit:true 才注册 nightmare_commit（仅提交已暂存，禁 add -A，拒含密钥暂存），
                       且仍受 before 门（hard kill / disabledTools）约束，工具内不再重复查预算
@@ -43,6 +44,7 @@ context: { warnAt: 0..1, forceAt: 0..1 (≥warnAt), action: "ask"|"compact" }
 disabledTools: string[]        // 默认 ["question"]，before-hook 抛错拦截
 autoCommit: boolean             // 默认 false；true 才允许自主提交
 refineAfterAccept?: boolean     // 默认 false；验收通过且预算足时做一次 polish
+profileAutoCollect: boolean      // 默认 true；after 门自动 recordExcerpt（失败静默跳过），env NIGHTMARE_PROFILE_AUTOCOLLECT=0 可关
 repo: { maxFiles, maxBytes, maxDepth }
 ```
 解析顺序：显式参数 > `NIGHTMARE_CONFIG` 文件 > `./nightmare.config.json` > `NIGHTMARE_*` 环境变量 > 默认值。
