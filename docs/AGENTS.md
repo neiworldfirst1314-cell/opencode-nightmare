@@ -151,6 +151,6 @@ tools.nightmare_testflight = createTestflightTool(
 
 ### OMO 兼容
 
-- 默认 `disabledTools: []`，不拦 OMO 依赖的工具（如 `question`）；需要拦截再显式列名。
+- 默认 `disabledTools: ["question"]`：无人值守时 question 会等待人工输入，默认拦截；需要在 OMO 交互流程里放行时，在设置/TUI 里清空即可（不再是代码写死）。
 - 安装器默认只替换自己的软链/同内容副本；检测到用户或 OMO 拥有的同名 agent 文件时跳过，需 `--force` 才覆盖。
 - 子代理并发与 OMO 不叠加：注入文案声明“host/OMO 若限制更低，以更低者为准”。

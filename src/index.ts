@@ -147,7 +147,7 @@ export interface NightmareConfig {
 export const DEFAULT_CONFIG: NightmareConfig = {
   budget: { soft: { ...DEFAULT_SOFT }, hard: { ...DEFAULT_HARD } },
   context: { warnAt: 0.7, forceAt: 0.9, action: "ask" },
-  disabledTools: [],
+  disabledTools: ["question"],
   permissions: { mode: "sandbox" },
   autoCommit: false,
   profileAutoCollect: false,
@@ -1155,6 +1155,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     mirrorModel: typeof cfg.mirror?.model === "string" && cfg.mirror.model.trim() ? cfg.mirror.model.trim() : null,
     orchestratorPersona: cfg.orchestratorPersona ?? "",
     subagentConcurrency: cfg.subagentConcurrency,
+    disabledTools: [...cfg.disabledTools],
     budget: cfg.budget,
     context: cfg.context,
   })
@@ -1174,6 +1175,23 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       const oldest = mirrorChildSessions.values().next().value as string | undefined
       if (oldest === undefined) break
       mirrorChildSessions.delete(oldest)
+    }
+  }
+  // Subagent (child) sessions: their prompts are delegated tasks, not user
+  // preferences. Mirror must never distill them into the shared profile.
+  const subagentSessions = new Set<string>()
+  const markSubagentSession = (sid: string, isChild: boolean): void => {
+    if (!sid) return
+    if (!isChild) {
+      subagentSessions.delete(sid)
+      return
+    }
+    subagentSessions.delete(sid)
+    subagentSessions.add(sid)
+    while (subagentSessions.size > 200) {
+      const oldest = subagentSessions.values().next().value as string | undefined
+      if (oldest === undefined) break
+      subagentSessions.delete(oldest)
     }
   }
   const generateMirrorWithModel = async (
@@ -1220,6 +1238,20 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   // runMirrorNow dedupes; reads live cfg so settings.set takes effect.
   const triggerMirror = async (sid: string): Promise<{ ok: boolean; state: string; note: string }> => {
     const id = sid || "default"
+    if (subagentSessions.has(id)) {
+      return { ok: false, state: "skipped", note: "child session (subagent) — mirror skipped" }
+    }
+    // Defensive: if session.created was missed (plugin reload mid-session), ask
+    // the host once whether this is a child session.
+    try {
+      const info = await (host as { session?: { get?: (i: { sessionID: string }) => Promise<unknown> } })?.session?.get?.({ sessionID: id })
+      if (isRecord(info) && typeof info.parentID === "string" && info.parentID) {
+        markSubagentSession(id, true)
+        return { ok: false, state: "skipped", note: "child session (subagent) — mirror skipped" }
+      }
+    } catch {
+      /* no host lookup → fall through */
+    }
     if (isMirrorRunning(id)) return { ok: false, state: "running", note: "mirror already running for this session" }
     const mh = mirrorHostOf(host)
     if (!mh) return { ok: false, state: "failed", note: "host session.generate/context unavailable on this host" }
@@ -1293,6 +1325,10 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         cfg.subagentConcurrency = v.subagentConcurrency
         applied.push("subagentConcurrency")
       }
+      if (v.disabledTools !== undefined) {
+        cfg.disabledTools = v.disabledTools
+        applied.push("disabledTools")
+      }
       if (v.budgetSoft || v.budgetHard) {
         cfg.budget = clampDualBudget(v.budgetSoft ?? cfg.budget.soft, v.budgetHard ?? cfg.budget.hard)
         applied.push("budget")
@@ -1319,6 +1355,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       }
       if (v.context) persistPatch.context = cfg.context
       if (v.subagentConcurrency !== undefined) persistPatch.subagentConcurrency = cfg.subagentConcurrency
+      if (v.disabledTools !== undefined) persistPatch.disabledTools = cfg.disabledTools
       let persisted = true
       let persistError: string | undefined
       if (Object.keys(persistPatch).length > 0) {
@@ -1964,6 +2001,8 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     syncHostUsage,
     collectModels,
     isMirrorChildSession: (sid: string) => mirrorChildSessions.has(sid),
+    isSubagentSession: (sid: string) => subagentSessions.has(sid),
+    markSubagentSession,
     isSessionDisabled,
     orchestratorPersona: () => cfg.orchestratorPersona ?? "",
     subagentConcurrency: () => cfg.subagentConcurrency,
@@ -2142,7 +2181,9 @@ export default Plugin.define({
           } else if (t === "session.created" && data && typeof data.sessionID === "string") {
             // Auto mode: one run ledger per NEW ROOT session. Child sessions
             // (subagents) carry parentID and are skipped.
-            if (typeof data.parentID !== "string" || !data.parentID) {
+            const isChild = typeof data.parentID === "string" && !!data.parentID
+            built.markSubagentSession(data.sessionID, isChild)
+            if (!isChild) {
               built.beginAutoRun(data.sessionID)
             }
           } else if (t === "session.execution.succeeded" && data && typeof data.sessionID === "string") {
@@ -2155,6 +2196,8 @@ export default Plugin.define({
             // let Mirror run (own generate noise guarded, no recursion).
             void built.syncHostUsage(sid, true).catch(() => { /* unknown stays unknown */ })
             void built.collectModels(sid, true).catch(() => { /* keep last good scan */ })
+            // Subagent sessions are delegated tasks, not user profile evidence.
+            if (built.isSubagentSession(sid)) continue
             if (isMirrorRunning(sid)) continue
             void built.triggerMirror(sid).catch(() => { /* triggerMirror never rejects; belt-and-suspenders */ })
           } else if (

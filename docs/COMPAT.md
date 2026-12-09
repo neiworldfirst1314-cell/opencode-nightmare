@@ -141,8 +141,8 @@ nightmare_assess / nightmare_testflight（本插件 tools 表注册的工具）
 
 ## OMO（oh-my-opencode-slim）兼容
 
-- **工具不误禁**：`disabledTools` 默认改为 `[]`；不再默认拦 `question`。OMO 依赖的工
-  具不会被插件静默拒绝，需要禁用时显式列名。
+- **工具拦截可配**：`disabledTools` 默认 `["question"]`（无人值守时它会等待人工输入，影响全自动流程）；用户可在 settings/TUI 里增删，清空即全部放行。默认值不再写死在代码里，
+  通过设置持久化。
 - **安装不接管**：`scripts/install.mjs` / `install-commands.sh` 只替换本安装器自己的
   软链或内容相同的副本；发现用户/OMO 拥有的同名 agent 文件默认跳过并提示，`--force`
   才覆盖。现有 OMO agent（`astra-analyst` / `flash-worker` / `opus-designer` 等）与

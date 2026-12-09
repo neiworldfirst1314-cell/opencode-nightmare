@@ -326,6 +326,47 @@ async function main() {
     assert.equal(prefs.excerptCount(sid), 0, "buffer cleared again after the second success")
   })
 
+  await test("only real user text is evidence (assistant replies excluded)", async () => {
+    const sid = uid("user_only")
+    let gen = 0
+    let prompt = ""
+    const host = {
+      context: async () => [
+        { type: "user", text: "I like jazz" },
+        { type: "assistant", content: [{ type: "text", text: "LONG TECHNICAL ANSWER SHOULD NOT APPEAR" }] },
+      ],
+      generate: async (input) => {
+        gen += 1
+        prompt = input.prompt
+        return { text: '{"prefs":{"music":"jazz"}}' }
+      },
+    }
+    const res = await rpc.runMirrorNow(host, opts(), sid)
+    assert.equal(res.ok, true, res.note)
+    assert.equal(gen, 1)
+    assert.match(prompt, /I like jazz/)
+    assert.doesNotMatch(prompt, /LONG TECHNICAL ANSWER SHOULD NOT APPEAR/)
+  })
+
+  await test("assistant-only context is skipped (no user evidence)", async () => {
+    const sid = uid("assistant_only")
+    let gen = 0
+    const host = {
+      context: async () => [
+        { type: "assistant", content: [{ type: "text", text: "engineering log only" }] },
+      ],
+      generate: async () => {
+        gen += 1
+        return { text: '{"persona":"should-not-apply"}' }
+      },
+    }
+    const res = await rpc.runMirrorNow(host, opts(), sid)
+    assert.equal(res.ok, false)
+    assert.equal(res.state, "skipped")
+    assert.match(res.note, /no user evidence/)
+    assert.equal(gen, 0)
+  })
+
   console.log(`\n${passed} passed, ${failed} failed`)
   if (failed > 0) process.exitCode = 1
 }

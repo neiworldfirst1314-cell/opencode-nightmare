@@ -47,7 +47,7 @@ setPersona（persona ≤ 10k）/ mergePrefs（合并 ≤ 15k）
 
 `resolveMirrorConfig` 解析：显式参数 > `NIGHTMARE_MIRROR_TARGET=persona|prefs|both` > 默认 `both`。
 
-证据口径：mirror 只把真实用户消息/assistant text 作为证据；`profileAutoCollect` 默认 **false**，避免工具输出（测试日志、命令结果）混入偏好缓冲。开启后缓冲会包含工具输出，需自行承担噪声。
+证据口径：mirror 只把**真实用户消息**（`type:"user"`）作为证据，assistant 文本/工具输出都不算；`profileAutoCollect` 默认 **false**，避免工具日志混入偏好缓冲。
 
 ## 4. 工具行为（`nightmare_mirror`）
 
@@ -66,6 +66,7 @@ setPersona（persona ≤ 10k）/ mergePrefs（合并 ≤ 15k）
 
 ```
 session.execution.succeeded（server 事件 drain；TUI mirror.trigger RPC 为后备触发）
+   │  子会话（subagent，session.created 带 parentID）一律跳过：委派任务不是用户偏好
    │  singleflight（同 session 一次在途；generate 期间的新 succeeded 直接跳过，不递归）
    ▼
 硬预算门：checkHard(hard) 超限即 skipped（失败不写、不清缓冲）

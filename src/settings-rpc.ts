@@ -63,6 +63,7 @@ const settingsPatchSchema = {
     budgetSoft: trackSchema,
     budgetHard: trackSchema,
     subagentConcurrency: { type: "integer", minimum: 1, maximum: MAX_SUBAGENT_CONCURRENCY },
+    disabledTools: { type: "array", items: { type: "string", maxLength: 64 } },
     context: {
       type: "object",
       properties: {
@@ -171,6 +172,8 @@ export interface SettingsSnapshot {
   orchestratorPersona: string
   /** Concurrently running subagents (1..5). Total spawned over the task is NOT capped. */
   subagentConcurrency: number
+  /** Tools refused before execution. Default `["question"]` for unattended automation. */
+  disabledTools: string[]
   budget: { soft: BudgetTrack; hard: BudgetTrack }
   context: { warnAt: number; forceAt: number; action: "ask" | "compact" }
 }
@@ -225,6 +228,22 @@ function cleanSubagentConcurrency(v: unknown): number | undefined {
   const n = typeof v === "number" ? v : Number(v)
   if (!Number.isInteger(n) || n < 1 || n > MAX_SUBAGENT_CONCURRENCY) return undefined
   return n
+}
+
+const TOOL_NAME_RE = /^[A-Za-z0-9_.:\/-]{1,64}$/
+/** Disabled-tool list: trim, dedupe, reject the whole list on any invalid entry. `[]` clears. */
+function cleanToolList(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined
+  const out: string[] = []
+  for (const raw of v) {
+    if (typeof raw !== "string") return undefined
+    const t = raw.trim()
+    if (!t) continue
+    if (!TOOL_NAME_RE.test(t)) return undefined
+    if (!out.includes(t)) out.push(t)
+  }
+  if (out.length > 64) return undefined
+  return out
 }
 
 const MODEL_REF_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._:-]+$/
@@ -291,6 +310,8 @@ export interface ValidatedPatch {
   orchestratorPersona?: string
   /** Concurrently running subagents (1..5). Total spawned over the task is unlimited. */
   subagentConcurrency?: number
+  /** Tools refused before execution. `[]` clears; default blocks `question`. */
+  disabledTools?: string[]
   budgetSoft?: BudgetTrack
   budgetHard?: BudgetTrack
   context?: { warnAt: number; forceAt: number; action: "ask" | "compact" }
@@ -336,6 +357,11 @@ export function validateSettingsPatch(
     const n = cleanSubagentConcurrency(input.subagentConcurrency)
     if (n !== undefined) out.subagentConcurrency = n
     else out.rejected.push(`subagentConcurrency must be an integer 1..${MAX_SUBAGENT_CONCURRENCY} (running concurrency; total is unlimited)`)
+  }
+  if (input.disabledTools !== undefined) {
+    const list = cleanToolList(input.disabledTools)
+    if (list !== undefined) out.disabledTools = list
+    else out.rejected.push("disabledTools must be an array of tool names (letters/digits/_.:/- , ≤64 chars each, ≤64 entries)")
   }
   if (input.budgetSoft !== undefined) {
     const t = cleanTrack(input.budgetSoft)
@@ -433,15 +459,13 @@ function redact(s: string): string {
 function userEvidence(messages: unknown): string[] {
   const out: string[] = []
   const list = Array.isArray(messages) ? messages : []
+  // Only real USER messages are preference evidence. Assistant text is the
+  // model's own output (and a subagent's task prompt is not the user's voice),
+  // so including it would let engineering logs/replies rewrite the persona.
   for (const m of list.slice(-30)) {
     if (!isRecord(m)) continue
     if (m.type === "user" && typeof m.text === "string" && m.text.trim()) {
       out.push(`user: ${redact(clip(m.text.replace(/\s+/g, " ").trim(), MAX_SNIPPET_CHARS))}`)
-    } else if (m.type === "assistant" && Array.isArray(m.content)) {
-      for (const c of m.content) {
-        if (!isRecord(c) || c.type !== "text" || typeof c.text !== "string" || !c.text.trim()) continue
-        out.push(`assistant: ${redact(clip(c.text.replace(/\s+/g, " ").trim(), MAX_SNIPPET_CHARS))}`)
-      }
     }
   }
   return out

@@ -43,7 +43,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 | `budget.soft/hard.{limit,unit}` | `soft 100000 tokens / hard 200000 tokens` | soft 超限仅 `warn` 参考（永不阻断）；hard 超限抛错终止一切（含 commit）；`hard>=soft` 同单位时自动钳制 |
 | `refineAfterAccept` | `false` | 验收无不足且预算充足时做一次 polish，否则直接通过 |
 | `context.warnAt/forceAt/action` | `0.7/0.9/ask` | 接近阈值自判提示；达强制值 `action:compact` 且宿主有 `client.session.compact` 才调宿主 compact，缺失/失败时只记日志降级提示（server 侧 context 不转人工确认；TUI 设置对话框的 confirm 是另一条设置变更流程） |
-| `disabledTools` | `[]` | 执行前拦截并说明原因；默认空以免拦掉 OMO 等插件依赖的工具（如 `question`），需要时显式列名 |
+| `disabledTools` | `["question"]` | 执行前拦截并说明原因；默认拦 `question`（无人值守时它会等待人工输入）。可在设置里增删，清空即全部放行 |
 | `permissions.mode` | `sandbox` | 全局权限开关：`sandbox`（默认，外部工具 advisory warn）/`full`（普通工具不拦截）；denylist 破坏性指令（`rm -rf /`、`mkfs`、`dd`、fork 炸弹、包管理器装/更、`/etc /boot /sys /proc` 写、`chmod -R 777 /` 等 13 项，见 `docs/PERMISSIONS.md`）在 `before` 门首行强制拒绝，`full` 也绕不过 |
 | `autoCommit` | `false` | 默认不提交；`true` 才注册自主提交工具，且不绕过预算/禁用 |
 | `profileAutoCollect` | `false` | 工具结果文本自动记入偏好片段缓冲（默认关，避免测试日志/命令输出污染 mirror；`NIGHTMARE_PROFILE_AUTOCOLLECT=1` 可开） |

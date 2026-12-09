@@ -59,6 +59,7 @@ type SettingKey =
   | "mirrorModel"
   | "orchestratorPersona"
   | "subagentConcurrency"
+  | "disabledTools"
   | "budgetSoft"
   | "budgetHard"
   | "context"
@@ -518,9 +519,13 @@ function parseSettingsSnapshot(raw: unknown): SettingsSnapshot | null {
   ) {
     return null
   }
+  if (!Array.isArray(raw.disabledTools) || raw.disabledTools.some((t) => typeof t !== "string")) {
+    return null
+  }
   const mirrorModel: string | null = raw.mirrorModel
   const orchestratorPersona: string = raw.orchestratorPersona
   const subagentConcurrency: number = raw.subagentConcurrency
+  const disabledTools: string[] = raw.disabledTools as string[]
   if (!isRecord(raw.budget)) return null
   const soft = parseLimit(raw.budget.soft)
   const hard = parseLimit(raw.budget.hard)
@@ -540,6 +545,7 @@ function parseSettingsSnapshot(raw: unknown): SettingsSnapshot | null {
     mirrorModel,
     orchestratorPersona,
     subagentConcurrency,
+    disabledTools,
     budget: { soft, hard },
     context: { warnAt, forceAt, action },
   }
@@ -791,6 +797,11 @@ function patchMatches(snapshot: SettingsSnapshot, key: string, value: unknown): 
       return typeof value === "string" && value.trim() === snapshot.orchestratorPersona
     case "subagentConcurrency":
       return value === snapshot.subagentConcurrency
+    case "disabledTools": {
+      if (!Array.isArray(value) || value.some((t) => typeof t !== "string")) return false
+      const norm = (list: string[]) => [...list].map((t) => t.trim()).filter(Boolean).sort()
+      return norm(value as string[]).join(",") === norm(snapshot.disabledTools).join(",")
+    }
     case "budgetSoft": {
       const t = parseLimit(value)
       return !!t && t.limit === snapshot.budget.soft.limit && t.unit === snapshot.budget.soft.unit
@@ -833,6 +844,8 @@ function describeSetting(snapshot: SettingsSnapshot, key: SettingKey): string {
       }`
     case "subagentConcurrency":
       return `subagent concurrency ${snapshot.subagentConcurrency} running (total unlimited)`
+    case "disabledTools":
+      return `blocked tools ${snapshot.disabledTools.length ? snapshot.disabledTools.join(", ") : "none"}`
     case "budgetSoft":
     case "budgetHard":
       return `budget soft ${fmtLimit(snapshot.budget.soft)} · hard ${fmtLimit(snapshot.budget.hard)}`
@@ -1491,6 +1504,20 @@ async function editSetting(
     return
   }
 
+  if (key === "disabledTools") {
+    const raw = await dialog.prompt({
+      title: "blocked tools — comma-separated tool names (empty = allow all; default question)",
+      value: cfg.disabledTools.join(", "),
+    })
+    if (raw === undefined) return
+    const list = String(raw)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+    await applySetting(runtime, { disabledTools: list }, "disabledTools", sessionID)
+    return
+  }
+
   if (key === "budgetSoft" || key === "budgetHard") {
     const currentTrack = key === "budgetSoft" ? cfg.budget.soft : cfg.budget.hard
     const limit = await promptPositiveInt(
@@ -1582,8 +1609,8 @@ function aboutMessage(): string {
     "Nightmare TUI — configuration and security\n\n" +
     "• Settings are sent to the server RPC (opencode-nightmare) and only update this running server's in-memory config. " +
     "Restart re-reads nightmare.config.json; the TUI never writes opencode.json or nightmare.config.json.\n" +
-    "• Editable here: permissions.mode, refineAfterAccept, mirror target, mirror model, orchestrator persona, subagent concurrency, budget soft/hard, context thresholds/action. " +
-    "Other keys (disabledTools, autoCommit, repo limits, profileAutoCollect, testflight) stay in nightmare.config.json and are not changed by the TUI.\n" +
+    "• Editable here: permissions.mode, refineAfterAccept, mirror target, mirror model, orchestrator persona, subagent concurrency, blocked tools, budget soft/hard, context thresholds/action. " +
+    "Other keys (autoCommit, repo limits, profileAutoCollect, testflight) stay in nightmare.config.json and are not changed by the TUI.\n" +
     "• mirror model is \"providerID/modelID\" used only by Mirror; empty inherits the session model. " +
     "orchestrator persona is injected only into the Orchestrator agent's system prompt (≤4000 chars; over-limit is rejected, never truncated; empty clears).\n" +
     "• Every change is verified against the server's returned snapshot. If the server clamps a value, the sidebar and toast show the server's final value.\n" +
@@ -1657,6 +1684,12 @@ async function openSettingsDialog(runtime: Runtime, sessionID?: string): Promise
           value: "subagentConcurrency",
           description:
             "Max subagents RUNNING at once (1-5). This is concurrency, not a total cap: keep spawning as slots free.",
+        },
+        {
+          title: `Blocked tools · ${current.disabledTools.length ? current.disabledTools.join(", ") : "none"}`,
+          value: "disabledTools",
+          description:
+            "Tools refused before execution. Default question (it waits for human input and breaks unattended runs). Empty = allow all.",
         },
         {
           title: `Refine after accept · ${current.refineAfterAccept ? "on" : "off"}`,
@@ -1802,7 +1835,9 @@ function statusReport(runtime: Runtime, sessionID: string, snapshot: StatusSnaps
         cfg.mirrorModel ?? "inherit session"
       }, orchestrator persona ${
         cfg.orchestratorPersona ? `${cfg.orchestratorPersona.length} chars` : "none"
-      }, subagent concurrency ${cfg.subagentConcurrency} running (total unlimited); budget soft ${fmtLimit(
+      }, subagent concurrency ${cfg.subagentConcurrency} running (total unlimited), blocked tools ${
+        cfg.disabledTools.length ? cfg.disabledTools.join(", ") : "none"
+      }; budget soft ${fmtLimit(
         cfg.budget.soft,
       )}, hard ${fmtLimit(cfg.budget.hard)}; context ${pct(cfg.context.warnAt)}/${pct(
         cfg.context.forceAt,

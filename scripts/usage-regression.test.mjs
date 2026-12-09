@@ -528,11 +528,13 @@ async function main() {
       budgetHard: { limit: 4321, unit: "tokens" },
       context: { warnAt: 0.55, forceAt: 0.85, action: "compact" },
       subagentConcurrency: 3,
+      disabledTools: ["question", "bash"],
     })
     assert.equal(res.ok, true)
     assert.equal(res.persisted, true)
     assert.ok(res.applied.includes("budget") && res.applied.includes("context"))
     assert.ok(res.applied.includes("subagentConcurrency"))
+    assert.ok(res.applied.includes("disabledTools"))
 
     const raw = JSON.parse(fs.readFileSync(configPath, "utf8"))
     assert.equal(raw.budget.soft.limit, 1234)
@@ -540,6 +542,7 @@ async function main() {
     assert.equal(raw.context.warnAt, 0.55)
     assert.equal(raw.context.action, "compact")
     assert.equal(raw.subagentConcurrency, 3)
+    assert.deepEqual(raw.disabledTools, ["question", "bash"])
 
     // A reconnect = fresh loadConfig(); it must NOT be factory defaults.
     const reloaded = await index.loadConfig()
@@ -549,6 +552,22 @@ async function main() {
     assert.equal(reloaded.context.forceAt, 0.85)
     assert.equal(reloaded.context.action, "compact")
     assert.equal(reloaded.subagentConcurrency, 3)
+    assert.deepEqual(reloaded.disabledTools, ["question", "bash"])
+  })
+
+  await test("disabledTools: question is blocked by default and the list is user-editable", () => {
+    assert.deepEqual(index.DEFAULT_CONFIG.disabledTools, ["question"])
+    const ctx = { warnAt: 0.7, forceAt: 0.9, action: "ask" }
+    assert.deepEqual(rpc.validateSettingsPatch({ disabledTools: [] }, ctx).disabledTools, [])
+    assert.deepEqual(
+      rpc.validateSettingsPatch({ disabledTools: [" question ", "question", "bash"] }, ctx).disabledTools,
+      ["question", "bash"],
+    )
+    const bad = rpc.validateSettingsPatch({ disabledTools: ["a b"] }, ctx)
+    assert.equal(bad.disabledTools, undefined)
+    assert.equal(bad.rejected.length, 1)
+    const notArray = rpc.validateSettingsPatch({ disabledTools: "question" }, ctx)
+    assert.equal(notArray.disabledTools, undefined)
   })
 
   await test("subagent concurrency is a running cap (1..5), not a total cap", () => {
