@@ -4,12 +4,19 @@ description: Start nightmare run ledger (fork backup, bind todo + expectedOutcom
 
 # /run_nightmare — 接收提示（与 `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt` 同语义）
 
-> 宿主说明：server 插件 API（`@opencode/plugin 2.4.6` 已核对）无 slash 注册、
-> 无终端侧栏 API。本文件即 opencode 终端自定义命令的标准载体：
-> 宿主发现 `~/.config/opencode/commands/`（全局）或 `.opencode/commands/`（项目级）
+> 宿主说明：本文件即 opencode 终端自定义命令的标准载体：宿主发现
+> `~/.config/opencode/commands/`（全局）或 `.opencode/commands/`（项目级）
 > 下的同名 `.md` 即注册为 `/run_nightmare`。
+> TUI 车道（`src/tui.tsx`）**不**注册 `/run_nightmare` slash（避免遮蔽本文件），
+> 只提供 `/nightmare-settings`、`/nightmare-status`、`/nightmare-about`；
+> 本文件为 server 侧 canonical 定义，保留不删。
+> 注意：本命令只在**被调用的那个会话**建 run 台账（内存态），不会自动套用到新会话。
 
 用户调用 `/run_nightmare` 时，按以下顺序执行（纯数据台账，不调模型、不起 agent）：
+
+> 自动模式（`autoRun`，默认开）下，新会话已自动建好 `forked` 台账，并在首条消息末尾
+> 注入过一次接收提示；此时可直接从「步骤 2」开始。手动 `nightmare_run start` 会
+> **重建**台账（覆盖同会话旧记录），已有绑定需要重新 accept。
 
 ## 1. 已自动 fork 备份（start）
 
@@ -22,7 +29,8 @@ description: Start nightmare run ledger (fork backup, bind todo + expectedOutcom
 
 - 把用户需求拆成 todo list（`nightmare_todo_create`）：
   objective 必须以 `[run:<runID>]` 开头，items 为可执行步骤
-  （`acceptRequirement` 强制校验 `todoObjective.includes(runID)`，不含即抛错）。
+  （`accept` 会读取真实列表校验：列表须存在、未关闭、objective 与传入值完全一致；
+   runID 只是附加断言，不符即抛错）。
 - 同时输出“最终期待成果”`expectedOutcome` 文本（验收对照基准），经
   `nightmare_run accept` 登记 `requirement + expectedOutcome + todoObjective`，
   三者绑定同一 `runID` → `stage: working`。
@@ -41,6 +49,8 @@ description: Start nightmare run ledger (fork backup, bind todo + expectedOutcom
 
 - todo 全部 `done / skipped`、首次 `isCleared` 即触发 Assesser 对比
  （`shouldTriggerRunAssess → markRunAssessing`）：实际成果 vs `expectedOutcome`。
+- `compare` 不能绕过清空检查：管线读取真实 todo 列表，要求
+  `cleared === true && pending === 0` 且绑定未失效，否则直接拒绝、不推进 stage。
 - 验收时经 `nightmare_run compare` 如实填写 `compare { match, gaps[] }`，
   不得虚报通过（管线只做数据搬运 `cleanRunCompare` + hard 轨充足性判定）。
 - 去向（`decideRunAfterCompare`，沿用 `MAX_FIX_ROUNDS=2`）：
@@ -48,4 +58,5 @@ description: Start nightmare run ledger (fork backup, bind todo + expectedOutcom
   经 `nightmare_run resume` 回 `working`；`match=false` 但 gaps 为空 → `stopped`
   （compare 自相矛盾，不计返工，待人工复核）；预算用尽 / 超轮 → `stopped`（如实上报）。
 - 终态经 `nightmare_run report` 输出机读 `{ runID, pass, rounds, budgetUsed }`
- （仅 `done / stopped` 可出，`budgetUsed` 由调用方从 dualProbe 注入）。
+ （仅 `done / stopped` 可出；`pass` 取自 RunRecord 落子结果，调用方传入的 `pass`
+  只用于核对，不一致返回 `mismatch: true` 并以 record 为准）。

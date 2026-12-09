@@ -80,3 +80,17 @@
   本车道只写文件/文档，不执行任何实例启动、swap 操作、重测试），**本次未执行**，待 Orchestrator
   在具备 root/swap 后的验证环境中补跑。dry-run 规范：
   `tsc --noEmit -p /path/to/opencode-nightmare/tsconfig.json`（说明用，未执行）。
+
+## Windows
+
+- 边界判定统一走导出纯函数 `isWithinPath(child, parent, opts?)`：默认
+  `caseInsensitive = process.platform === "win32"`、`sep = path.sep`；两侧去尾部多余分隔符
+  （保留 lone root `/`、`C:\` 形态），相等或以 `parent + sep` 开头即在内；`sep = "\\"` 时同时把
+  `/` 当分隔符（Windows API 两者等价）。
+- `joinLexical` 的词法门与 `resolveInRoot` 的两处 realpath 门均改用该 helper；错误文案与
+  fail-closed 行为不变。`C:\Repo` 与 `c:\repo\src` 视为内，`C:\Repo2` 视为外。
+- 任一侧含 `..` 段一律判外（fail-closed）：调用方必须先 `path.resolve` 成绝对路径再传入。
+- 单测：`node scripts/windows-path.test.mjs`（win32 风格字符串在 Linux 也可跑）。
+- 未覆盖：8.3 短名、UNC 共享别名、`\\?\` 扩展前缀的等价换算，以及非 ASCII 大小写折叠与
+  Windows 不变量表差异；这类路径先 `realpath` 归一，无法归一即按“外”拒绝（宁可误拒）。
+

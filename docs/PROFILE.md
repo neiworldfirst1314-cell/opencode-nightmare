@@ -11,6 +11,10 @@ maps capped at 50 LRU each.
   identity. One global text + per-session override layer. `getPersona(sid?)`
   returns the override when set, else the global. `setPersona(text, sid?)`
   without `sid` writes global, with `sid` writes that session's overlay only.
+  The **global** text is shared by every session, persisted to
+  `nightmare.config.json` (`persona`) and re-seeded on startup, so a reconnect
+  never forgets it. `nightmare_persona_set` defaults to `scope:"global"`; pass
+  `scope:"session"` for a per-session override.
 - **Preferences** (`MAX_PREFS_CHARS = 15_000` serialized): taste/work habits
   as `Record<key, value>`. One global + per-session overlay; `getPrefs(sid?)`
   merges (session keys win). `appendPref(k, v, sid?)` sets one key,

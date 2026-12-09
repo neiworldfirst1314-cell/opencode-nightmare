@@ -141,3 +141,16 @@ tools.nightmare_testflight = createTestflightTool(
 - 已做轻量自检：三模块仅 `import type` 跨模块（运行依赖仅 `node:child_process`），导入目标（`usage.js` 的 `BudgetState`/`UsageStats`、同目录类型）均存在，无运行时循环。
 - 未启动任何实例/进程，无 swap 操作（按任务约束）。
 - 待 Orchestrator 在具备 root/swap 的验证环境中复跑全量 `tsc` + 冒烟。
+
+## 8. 安装/注册
+
+`bash scripts/install-commands.sh`（默认全局；`--project` 写当前目录 `.opencode/`）除 `commands/*.md` 外，还软链 `agents/assesser.md`、`agents/testflight.md` 到宿主 agent 目录；官方文档为复数 `agents/`（全局 `~/.config/opencode/agents/`、项目 `.opencode/agents/`）。
+跨平台入口（Windows 无需 bash）：`node scripts/install.mjs`（`--global` 默认 / `--project` / `--dry-run` / `--help`，零依赖，Node >= 18），或 PowerShell 薄包装 `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`。全局目录取 `${XDG_CONFIG_HOME:-~/.config}/opencode`（Windows 即 `%USERPROFILE%\.config\opencode`），项目目录为 `<cwd>/.opencode`；符号链接优先，Windows 无权限（EPERM/EACCES）时复制并打印 `copied (no symlink privilege)`；重跑幂等。Windows 路径核对与未验证项见 `docs/WINDOWS.md`。
+该步骤只注册 subagent 角色，不改变管线并发：`src/agents/pipeline.ts` 已由 `clampAgents` 钳制 `maxAgents <= MAX_AGENTS=5`。
+用户可设的是**同时运行**上限 `subagentConcurrency`（1..5，默认 5，settings/TUI 可改），不是总量：槽位释放后可继续开，任务内总子代理数不封顶。
+
+### OMO 兼容
+
+- 默认 `disabledTools: []`，不拦 OMO 依赖的工具（如 `question`）；需要拦截再显式列名。
+- 安装器默认只替换自己的软链/同内容副本；检测到用户或 OMO 拥有的同名 agent 文件时跳过，需 `--force` 才覆盖。
+- 子代理并发与 OMO 不叠加：注入文案声明“host/OMO 若限制更低，以更低者为准”。

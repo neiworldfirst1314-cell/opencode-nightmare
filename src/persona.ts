@@ -19,6 +19,16 @@ export const PERSONA_DISTILL_HINT =
 
 let globalPersona = "";
 let globalRevision = 0;
+let globalPersonaListener: ((text: string) => void) | null = null;
+
+/**
+ * Register a sink for global-persona writes (index.ts persists it to config).
+ * Session overrides never fire it. Callback errors are swallowed: persistence
+ * must never fail a user write that already succeeded in memory.
+ */
+export function onGlobalPersonaChange(listener: ((text: string) => void) | null): void {
+  globalPersonaListener = listener;
+}
 
 /** Session override layer: sessionID -> persona text (set only, never falls back to ""). */
 const overrideBySession = new Map<string, { text: string; revision: number }>();
@@ -80,6 +90,11 @@ export function setPersona(text: string, sessionID?: string): string {
   if (!key) {
     globalPersona = next;
     globalRevision += 1;
+    try {
+      globalPersonaListener?.(globalPersona);
+    } catch {
+      /* persistence must never break the in-memory write */
+    }
     return globalPersona;
   }
   const sid = mustSession(key);

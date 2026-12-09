@@ -205,10 +205,61 @@ export async function verifyTargetRepo(
 
 // ---------------------------------------------------------------- 路径门（root 内 + realpath 防 symlink 越界）
 
+export interface IsWithinPathOptions {
+  /** 大小写不敏感比较。默认：process.platform === "win32"（Windows 路径不区分大小写）。 */
+  caseInsensitive?: boolean;
+  /** 路径分隔符。默认 path.sep；仅接受单字符 "/" 或 "\\"。 */
+  sep?: string;
+}
+
+/**
+ * 纯字符串边界判定：child 是否等于 parent 或位于 parent 之下。
+ *
+ * 语义：
+ * - 两侧先去尾部多余分隔符（lone root "/" / "C:\" 保留为根）；
+ * - child === parent（可含大小写折叠），或 child 以 parent + sep 开头（parent 已是根时直接前缀）；
+ * - sep 为 "\\" 时同时把 "/" 视为分隔符（Windows API 两者等价），便于混合写法；
+ * - 任一侧出现 ".." 段一律返回 false（fail-closed）；调用方须传 resolve 后的绝对路径。
+ *
+ * 约束：不访问文件系统、不调用 path.resolve/path.normalize；不做 8.3 短名、UNC
+ * 共享别名、`\\?\` 前缀的等价换算（这些场景请先 realpath 归一）。
+ * 单测可用 win32 风格字符串：`isWithinPath("c:\\repo\\src", "C:\\Repo", { caseInsensitive: true, sep: "\\" })`。
+ */
+export function isWithinPath(child: string, parent: string, opts: IsWithinPathOptions = {}): boolean {
+  if (typeof child !== "string" || typeof parent !== "string") return false;
+  if (child.length === 0 || parent.length === 0) return false;
+  const sep = opts.sep ?? path.sep;
+  if (sep !== "/" && sep !== "\\") return false;
+  const caseInsensitive = opts.caseInsensitive ?? process.platform === "win32";
+
+  const normalize = (p: string): string => {
+    const s = sep === "\\" ? p.replace(/\//g, "\\") : p;
+    let end = s.length;
+    while (end > 0 && s[end - 1] === sep) end -= 1;
+    if (end === 0) return sep; // 纯分隔符输入 → 该文件系统根
+    const out = s.slice(0, end);
+    // 盘符根 "C:\"：尾部隔符被剥掉后补回，保持根形态
+    if (end < s.length && sep === "\\" && out.length === 2 && /^[A-Za-z]:$/.test(out)) return out + sep;
+    return out;
+  };
+
+  const normChild = normalize(child);
+  const normParent = normalize(parent);
+  const hasDotDot = (p: string): boolean => p.split(sep).some((seg) => seg === "..");
+  if (hasDotDot(normChild) || hasDotDot(normParent)) return false;
+
+  const fold = (p: string): string => (caseInsensitive ? p.toLowerCase() : p);
+  const c = fold(normChild);
+  const par = fold(normParent);
+  if (c === par) return true;
+  const prefix = par.endsWith(sep) ? par : par + sep;
+  return c.startsWith(prefix);
+}
+
 function joinLexical(root: string, rel: string): string {
   const absRoot = path.resolve(root);
   const abs = path.resolve(absRoot, rel);
-  if (abs !== absRoot && !abs.startsWith(absRoot + path.sep)) {
+  if (!isWithinPath(abs, absRoot)) {
     throw new Error("nightmare: 路径越界（root 外），拒绝。");
   }
   return abs;
@@ -242,13 +293,13 @@ async function resolveInRoot(root: string, rel: string): Promise<string> {
     if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
     /* root 不存在则用词法根 */
   }
-  if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) {
+  if (!isWithinPath(realAbs, realRoot)) {
     throw new Error("nightmare: symlink 越界（realpath 落在 root 外），拒绝。");
   }
   // 文件自身若已存在且是 symlink，解析后再验一次；仅 ENOENT（不存在）回退，其余原样抛出。
   try {
     const realSelf = await fs.realpath(abs);
-    if (realSelf !== realRoot && !realSelf.startsWith(realRoot + path.sep)) {
+    if (!isWithinPath(realSelf, realRoot)) {
       throw new Error("nightmare: symlink 越界（文件实链落在 root 外），拒绝。");
     }
     return realSelf;

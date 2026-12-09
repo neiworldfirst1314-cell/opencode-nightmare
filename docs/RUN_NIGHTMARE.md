@@ -39,6 +39,11 @@ decideRunAfterCompare ─┬─ match=true → done（pass）
 `nightmare_run compare` / `nightmare_assess` 参数中如实填写，管线只清洗、
 搬运、判定去向。
 
+验收诚信（全部 fail-closed，不静默放行）：`compare` 必须先证明该会话 todo
+**真实已清空**且 run 绑定仍有效，否则拒绝且不推进 stage；`report` 的 `pass`
+只取自 `RunRecord`（compare 落子时持久化），调用方传入的 `pass` 仅用于核对，
+不一致会标 `mismatch`。
+
 ## 2. 状态机函数（`src/agents/pipeline.ts`）
 
 | 函数 | 输入 → 输出 |
@@ -47,7 +52,7 @@ decideRunAfterCompare ─┬─ match=true → done（pass）
 | `startRun(sessionID, usage, todos, configJson, runID?)` | 直接快照版建 run（`forkSession` 复用 todo/usage 快照语义） |
 | `openRun(sessionID, fork, runID?)` | 注入版建 run（接线用：`fork` 传 `forkTodoSession(cfg, sid)` 产物） |
 | `buildAcceptPrompt(runID)` | “接收提示”系统提示词模板（§4） |
-| `acceptRequirement(run, requirement, expectedOutcome, todoObjective, todoRevision?)` | `forked → working`；三件套非空 + objective 含 runID（fail-closed） |
+| `acceptRequirement(run, requirement, expectedOutcome, todoObjective, todoRevision?, todoState?)` | `forked → working`；三件套非空 + **真实 todo 列表存在/未关闭/objective 完全相等** + runID 附加断言（fail-closed） |
 | `shouldTriggerRunAssess(cleared, run)` | 首次 cleared 才 true（`assessed` 防重入；仅 working/fixing） |
 | `markRunAssessing(run)` | `working/fixing → assessing`（`assessed=true`） |
 | `cleanRunCompare({ match, gaps })` | 搬运清洗：`match` 严格 `=== true`；`match=true` 时 gaps 强制清空 |
@@ -55,26 +60,33 @@ decideRunAfterCompare ─┬─ match=true → done（pass）
 | `decideRunAfterCompare(compare, budgetSufficientHard, roundsUsed)` | 去向决策（沿用 `MAX_FIX_ROUNDS=2`） |
 | `applyRunDecision(run, decision)` | `assessing → fixing（rounds+1）/ done / stopped` |
 | `resumeRunWork(run)` | `fixing → working` 并重置 `assessed`（下次 cleared 可再触发） |
-| `isRunConclusionStale(run, currentRevision)` | `current !== intakeRevision` 即过期（复用 todo.ts revision 语义） |
-| `buildRunReport(run, pass, budgetUsed)` | 终态机读报告（仅 done/stopped；`budgetUsed` 由调用方从 dualProbe 注入） |
+| `isRunBindingStale(run, list)` | 绑定失效判定：list 缺失 / `closed` / objective 被替换 / revision 回退才 true；普通 `setStatus` 递增不算过期 |
+| `isRunConclusionStale(run, listOrRevision)` | 兼容导出：传 `RunTodoState\|null` 等价新函数；传裸 number 只检测 lineage 回退（`current < intakeRevision`） |
+| `buildRunReport(run, callerPass?, budgetUsed?)` | 终态机读报告（仅 done/stopped；`pass` 只读 `run.pass`，调用方 pass 仅核对，不一致标 `mismatch`） |
 | `nextRunStage(stage)` | 推进表（`assessing` 须经 `decideRunAfterCompare` 分叉，不得直走；终态返回自身） |
-| `createRunNightmareTool({ fork, probe, revision? })` | `nightmare_run` 工具工厂（ops 见 §6，本模块不自注册） |
+| `createRunNightmareTool({ fork, probe, todos?, revision? })` | `nightmare_run` 工具工厂（ops 见 §6，本模块不自注册；`todos` 缺失时 accept/compare fail-closed） |
 
 阶段推进：`forked → working → assessing → fixing → working … → done / stopped`。
 
 ## 3. runID 绑定约定（todo list 元数据）
 
-`src/todo.ts` 的 `TodoList` **无 metadata 字段**（且本任务禁改该文件），故绑定走双轨：
+`src/todo.ts` 的 `TodoList` **无 metadata 字段**（且本任务禁改该文件），
+故绑定改为**真实列表校验 + 文本约定**：
 
-- (a) **objective 前缀约定**：todo 的 objective 必须以 `[run:<runID>]` 开头
-  （`acceptRequirement` 强制校验 `todoObjective.includes(runID)`，不含即抛错）；
-- (b) **RunRecord 侧存**：`requirement / expectedOutcome / intakeRevision` 存于
+- (a) **真实列表强校验**：`accept` 必须读到该会话真实 todo 列表（经 `deps.todos`
+  注入 `RunTodoState{ objective, total, pending, cleared, closed, revision }`），
+  要求列表存在、`closed === false`、且 `objective` 与传入 `todoObjective`
+  trim 后**完全相等**；否则抛错、stage 保持 `forked`；
+- (b) **runID 附加断言**：`todoObjective` 仍须含 `runID`（`[run:<runID>]` 前缀），
+  但只是附加约束，**不再**是唯一绑定证据；
+- (c) **RunRecord 侧存**：`requirement / expectedOutcome / intakeRevision` 存于
   `RunRecord`（调用方持久化，见 §7），`expectedOutcome` 即验收对照基准。
 
-Stale 防护：`accept` 时建议传入 `defaultTodoStore.revision(sid)` 记为
-`intakeRevision`；之后任何 mutation（`addItem/update/setStatus/close/restore`
-都会 bump revision，见 `todo.ts`）都会使 `isRunConclusionStale()` 返回 true，
-调用方应把过期结论视为无效（与现有 `revision` 语义一致）。
+Stale 语义（修正后）：**`revision` 递增本身不再代表结论过期**——正常
+`accept → 多次 setStatus → compare` 全程 `stale === false`。只有以下情况
+`isRunBindingStale()` 返回 `true`：列表缺失、`closed`、objective 被替换
+（不再等于 `run.todoObjective`）、或 revision 回退（lineage 被回滚/重建）。
+即 stale 表示“验收结论所依据的绑定已失效”，而非“列表动过”。
 
 ## 4. “接收提示”模板（`buildAcceptPrompt` 产物，要点）
 
@@ -102,17 +114,25 @@ Assesser 车道口径差异注意：`assesser.ts` 的 `isBudgetSufficientForAsse
 
 ## 6. `nightmare_run` 工具 ops（`createRunNightmareTool`）
 
-状态经 args 进出（`run` 对象透传），调用方持持久化 Map；闭包内无全局缓存。
+状态经 args 进出；`run` 可省略——优先用显式传入的完整 `RunRecord`，缺省或结构不完整时回退该会话台账（`index.ts` 的 `runBySession`，经 `deps.getRun(sid)` 注入）。显式 `run.runID` 与台账不一致一律拒绝（防跨 run 串用）。闭包内无全局缓存。
 
 | op | 参数 | 返回 |
 |---|---|---|
 | `start` | （无，`sessionID` 取 ctx） | `{ run, acceptPrompt }` |
-| `accept` | `run, requirement, expectedOutcome, todoObjective` | `{ run }`（stage:working） |
-| `compare` | `run, match, gaps` | `{ run, compare, decision, budget, stale }`（落子已执行） |
-| `resume` | `run` | `{ run }`（fixing→working） |
-| `report` | `run, pass` | `{ report: { runID, pass, rounds, budgetUsed } }`（仅终态） |
+| `accept` | `run?, requirement, expectedOutcome, todoObjective` | `{ run }`（stage:working；真实列表校验失败即抛错） |
+| `compare` | `run?, match, gaps` | `{ run, compare, decision, budget, stale:false }`（先验真实列表已清空且绑定有效，落子已执行） |
+| `resume` | `run?` | `{ run }`（fixing→working） |
+| `report` | `run?, pass?` | `{ report: { runID, pass, rounds, budgetUsed }, mismatch?, note? }`（仅终态；`pass` 取自 RunRecord，调用方 pass 仅核对） |
+
+`compare` 前置条件（任一不满足即抛错，且**不推进 stage**）：
+run 已 `accept`（`todoObjective` 非空）、stage ∈ working/fixing/assessing、
+注入的真实列表 `cleared === true && total > 0 && pending === 0`、绑定未失效。
+`applyRunDecision` 落子时把 `decision` 与 `pass` 写入 `RunRecord`
+（`done ⇒ pass=true`；`fixing/stopped ⇒ pass=false`），`report` 只读该字段；
+record 无 `pass`（从未 compare）时 report fail-closed 抛错。
 
 跨会话防护：`run.sessionID` 与 ctx 会话不一致一律拒绝。
+台账回退：`run` 省略时用 `getRun(sid)` 取该会话当前记录（`compare` 的 `{match, gaps[]}` 因此可直接调用）；新 `todo_create` 只丢弃已定局（stage≠forked）的 run，保留 `start → todo_create → accept` 的 intake 句柄；`todo_close` 仍清空台账。
 
 ## 7. 接线片段（Orchestrator 合入 `src/index.ts`，本车道不代劳）
 
@@ -120,26 +140,45 @@ Assesser 车道口径差异注意：`assesser.ts` 的 `isBudgetSufficientForAsse
 import {
   createRunNightmareTool,
   shouldTriggerRunAssess,
+  isRunBindingStale,
   RUN_NIGHTMARE_WIRING_NOTE, // 常量备查，可选导入
 } from "./agents/pipeline.js";
-import type { RunRecord } from "./agents/pipeline.js";
+import type { RunRecord, RunTodoState } from "./agents/pipeline.js";
 
 // 1) RunRecord 持久化（与既有 forkBySession / fixRoundsBySession 同模式，≤50 会话 LRU）：
 const runBySession = new Map<string, RunRecord>();
 
-// 2) NightmarePlugin tools 表中追加（门控复用既有 disabledTools/budget，不另起）：
+// 2) 真实 todo 状态读取（accept/compare 完整性校验的唯一来源）：
+const runTodoState = (sid: string): RunTodoState | null => {
+  const l = defaultTodoStore.getList(sid);
+  if (!l) return null;
+  return {
+    objective: l.objective,
+    total: l.items.length,
+    pending: l.items.filter((i) => i.status !== "done" && i.status !== "skipped").length,
+    cleared: defaultTodoStore.isCleared(sid),
+    closed: l.closed,
+    revision: l.revision,
+  };
+};
+
+// 3) NightmarePlugin tools 表中追加（门控复用既有 disabledTools/budget，不另起）：
 tools.nightmare_run = createRunNightmareTool({
   fork: (sid) => forkTodoSession(cfg, sid),      // 复用既有 todo/usage/配置快照
   probe: (sid) => dualProbeVerdict(cfg, sid),    // 复用既有 dualProbe（hard→stop 才阻断）
+  todos: runTodoState,                           // 必需：缺失则 accept/compare fail-closed
   revision: (sid) => defaultTodoStore.revision(sid),
+  getRun: (sid) => runBySession.get(sid) ?? null, // 可选：run 省略时回退会话台账
 });
 
-// 3) todo 清空事件处（已有 autoAssessIfCleared 分流旁，按宿主实际 todo 事件名调整）：
+// 4) todo 清空事件处（已有 autoAssessIfCleared 分流旁，按宿主实际 todo 事件名调整）：
 // const run = runBySession.get(sid);
 // if (run && shouldTriggerRunAssess(cleared, run)) {
 //   // 标记 assessing 并持久化回 runBySession；模型随后经 nightmare_run compare
 //   // 填 { match, gaps[] }，管线只做搬运 + hard 轨判定；fix 轮回 working 时调 resume。
 // }
+// 结论有效性检查改用 isRunBindingStale(run, runTodoState(sid))，
+// 不要再用裸 revision !== intakeRevision（那会对正常 run 恒真）。
 ```
 
 工具键名：`nightmare_run`（台账 ops）。`nightmare_assess`（判定）与
@@ -148,7 +187,31 @@ tools.nightmare_run = createRunNightmareTool({
 
 ## 8. 本车道验证
 
-- `node_modules/.bin/tsc --noEmit -p tsconfig.json`：待补跑（结果见任务回复）。
-- 轻量自检：本节仅 `import type`（沿用文件既有三项），无新增运行时依赖、无循环；
-  `startRun/openRun` 复用 `forkSession`，`decideRunAfterCompare` 复用 `MAX_FIX_ROUNDS`。
+- `node_modules/.bin/tsc --noEmit -p tsconfig.json`：**已执行，通过**（含 `src/tui.tsx`）。
+- 聚焦测试：编译真实 `pipeline.ts + todo.ts` 到 /tmp 后跑，覆盖「未清空 compare 被拒且 stage 不变 / 清空后 compare 正常 / report 不能凭调用方 pass 伪造 / record 与调用方不一致被标记 / accept objective 不符或列表缺失被拒 / 正常 run 全程 stale=false、objective 替换后 stale=true」；临时产物已删。
 - 未启动任何实例/进程，无 swap 操作（按任务约束）。
+
+## 9. 自动模式与会话级开关（`src/index.ts` 接线，已完成）
+
+**自动模式**（`autoRun`，默认 `true`；`NIGHTMARE_AUTO_RUN=0` 或配置 `"autoRun": false` 关闭）
+只对**新 root 会话**生效，接线点全在 `src/index.ts`：
+
+1. `session.created` 事件且 `data.parentID` 为空 → `beginAutoRun(cfg, sid)`：
+   `openRun(sid, forkTodoSession(cfg, sid))` 建 `forked` 台账，并把 `sid` 放入
+   `autoRunPending`（≤50 上限，FIFO 淘汰）。子会话（subagent）一律跳过。
+2. `ctx.session.hook("context")` → `takeAutoRunPrompt(sid)` 一次性消费：把
+   `buildAcceptPrompt(runID)` 追加到**出站 system prompt**（`system.push`），用户可见的
+   `prompt.text` 保持原样（不刷屏）。仅当宿主没有 `context` hook 时，才降级为
+   `prompt.text` 末尾追加。宿主两者都无时只建台账、不注入（降级为手动 `/run_nightmare`）。
+3. 台账仍是内存态：重启清零、超 50 会话 LRU 淘汰；`autoRun` 关闭时 `session.created`
+   不产生任何副作用。
+
+**会话级开关**：`nightmare_session_control { op: "disable" | "enable" | "status" }`
+（TUI 走 RPC `session.set { sessionID, disabled }`，状态来自 `status.get` 的 `disabled`）。
+
+- disabled 时跳过：预算/上下文/`disabledTools` 门、Mirror 触发、画像自动收集、
+  自动注入、宿主用量被动刷新；其余 `nightmare_*` 工具一律拒绝
+  （`nightmare_session_control` 本身除外，否则无法重新开启）。
+- **破坏性指令 denylist 在 disabled 下仍然强制**（它是安全保证，不是可关的行为）。
+- 开关是内存态，≤50 会话，重启清零；状态只影响该 `sessionID`，不写全局配置。
+- `status.get` 的 `disabled` 与 trust 边界一致：TUI 只在 server 回包确认后才翻转显示。

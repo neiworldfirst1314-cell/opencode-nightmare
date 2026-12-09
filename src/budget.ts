@@ -2,8 +2,9 @@
 //
 // Scope: pure in-memory kill markers only. No timers, no IO, no host calls,
 // zero runtime deps. Usage COUNTERS ARE NOT duplicated here — all token/usd
-// numbers are read live from usage.ts (getUsageStats); this module only adds
-// soft/hard verdict semantics + a killed-session set on top.
+// numbers are read live from usage.ts (getAuthoritativeUsage: host cumulative
+// snapshot first, legacy counters as an explicit "est." fallback); this module
+// only adds soft/hard verdict semantics + a killed-session set on top.
 // Import direction is one-way: budget.ts → usage.ts (never index.ts), so
 // there is no import cycle (usage.ts never imports budget.ts).
 //
@@ -14,8 +15,8 @@
 // process restart zeroes kill markers AND usage counters (no persistence) —
 // see docs/BUDGET.md boundaries.
 
-import { getUsageStats } from "./usage.js"
-import type { BudgetUnit } from "./usage.js"
+import { getAuthoritativeUsage } from "./usage.js"
+import type { BudgetUnit, UsageSource } from "./usage.js"
 
 export type { BudgetUnit }
 
@@ -35,6 +36,10 @@ export interface SoftState {
   used: number
   limit: number
   unit: BudgetUnit
+  /** "host" = host cumulative totals; "estimate" = legacy fallback; "none" = unknown. */
+  source: UsageSource
+  /** false = no measurement (used is a placeholder; never render it as a real 0). */
+  known: boolean
   text: string
 }
 
@@ -46,6 +51,8 @@ export interface HardState {
   unit: BudgetUnit
   /** True when this session was terminated by the hard track (sticky marker). */
   killed: boolean
+  source: UsageSource
+  known: boolean
   text: string
 }
 
@@ -137,9 +144,23 @@ export function assertNotKilled(sessionID: string): void {
   }
 }
 
-function usedFor(unit: BudgetUnit, sessionID: string): number {
-  const st = getUsageStats(sessionID)
-  return unit === "usd" ? st.usd : st.tokens
+function usedFor(unit: BudgetUnit, sessionID: string): { used: number; source: UsageSource; known: boolean } {
+  const auth = getAuthoritativeUsage(sessionID)
+  return {
+    used: unit === "usd" ? auth.usd : auth.tokens,
+    source: auth.source,
+    known: auth.known,
+  }
+}
+
+function usagePhrase(unit: BudgetUnit, used: number, source: UsageSource): string {
+  if (source === "host") return `host ${unit} used=${used}`
+  if (source === "estimate") return `est. ${unit} used=${used}`
+  return `${unit} used unknown`
+}
+
+function unknownNote(known: boolean): string {
+  return known ? "" : " — no host usage data yet; unmeasured, gate stays open (not a measured 0)"
 }
 
 /**
@@ -150,14 +171,17 @@ function usedFor(unit: BudgetUnit, sessionID: string): number {
 export function checkSoft(soft: BudgetTrack, sessionID: string): SoftState {
   const id = normalizeSessionID(sessionID)
   const t = cleanTrack(soft, DEFAULT_SOFT)
-  const used = usedFor(t.unit, id)
+  const { used, source, known } = usedFor(t.unit, id)
+  const phrase = usagePhrase(t.unit, used, source)
   if (used < t.limit) {
     return {
       exceeded: false,
       used,
       limit: t.limit,
       unit: t.unit,
-      text: `nightmare: soft budget ok (${t.unit} used=${used}/${t.limit}; reference only).`,
+      source,
+      known,
+      text: `nightmare: soft budget ok (${phrase}/${t.limit}; reference only)${unknownNote(known)}.`,
     }
   }
   return {
@@ -165,8 +189,10 @@ export function checkSoft(soft: BudgetTrack, sessionID: string): SoftState {
     used,
     limit: t.limit,
     unit: t.unit,
+    source,
+    known,
     text:
-      `nightmare: soft budget reached (${t.unit} used=${used}/${t.limit}) — ` +
+      `nightmare: soft budget reached (${phrase}/${t.limit}) — ` +
       `reference only: consider converging scope; the model decides whether to ` +
       `continue. Not blocking.`,
   }
@@ -177,24 +203,29 @@ export function checkSoft(soft: BudgetTrack, sessionID: string): SoftState {
  * the sticky kill marker (so later before-gates refuse even before re-reading
  * counters). The caller MUST throw state.text to end the task; every later
  * tool call (including commit) is refused via isKilled/assertNotKilled.
+ *
+ * Safety: unknown usage (source "none") never blocks — there is no measured
+ * evidence — and the copy says so instead of pretending used=0 is a reading.
  */
 export function checkHard(hard: BudgetTrack, sessionID: string): HardState {
   const id = normalizeSessionID(sessionID)
   const t = cleanTrack(hard, DEFAULT_HARD)
   if (touchKilled(id)) {
-    const used = usedFor(t.unit, id)
+    const { used, source, known } = usedFor(t.unit, id)
     return {
       exceeded: true,
       used,
       limit: t.limit,
       unit: t.unit,
       killed: true,
+      source,
+      known,
       text:
         `nightmare: session "${id}" already terminated by hard budget ` +
-        `(${t.unit} used=${used}/${t.limit}) — all further tool execution refused (including commit).`,
+        `(${usagePhrase(t.unit, used, source)}/${t.limit}${unknownNote(known)}) — all further tool execution refused (including commit).`,
     }
   }
-  const used = usedFor(t.unit, id)
+  const { used, source, known } = usedFor(t.unit, id)
   if (used < t.limit) {
     return {
       exceeded: false,
@@ -202,7 +233,9 @@ export function checkHard(hard: BudgetTrack, sessionID: string): HardState {
       limit: t.limit,
       unit: t.unit,
       killed: false,
-      text: `nightmare: hard budget ok (${t.unit} used=${used}/${t.limit}).`,
+      source,
+      known,
+      text: `nightmare: hard budget ok (${usagePhrase(t.unit, used, source)}/${t.limit}${unknownNote(known)}).`,
     }
   }
   markKilled(id)
@@ -212,9 +245,11 @@ export function checkHard(hard: BudgetTrack, sessionID: string): HardState {
     limit: t.limit,
     unit: t.unit,
     killed: true,
+    source,
+    known,
     text:
-      `nightmare: hard budget exceeded (${t.unit} used=${used}/${t.limit}) — ` +
-      `task terminated; all further tool execution refused (including commit).`,
+      `nightmare: hard budget exceeded (${usagePhrase(t.unit, used, source)}/${t.limit}) — ` +
+      `task terminated; all further tool execution is refused (including commit).`,
   }
 }
 

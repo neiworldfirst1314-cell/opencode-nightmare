@@ -14,8 +14,12 @@ import {
   incCompact,
   getCompactCount,
   estimateTokens,
-  getUsageStats,
+  recordHostUsage,
+  getHostUsage,
+  getAuthoritativeUsage,
+  aggregateModelUsage,
 } from "./usage.js"
+import type { ModelUsageLine } from "./usage.js"
 import {
   clampDualBudget,
   checkSoft,
@@ -36,7 +40,17 @@ import {
 import type { AssesserVerdict, AssesserConfig } from "./agents/assesser.js"
 import { createTestflightTool } from "./agents/testflight.js"
 import { createMirrorTool, resolveMirrorConfig, applyMirrorResult } from "./agents/mirror.js"
-import type { MirrorTarget } from "./agents/mirror.js"
+import type { MirrorTarget, MirrorResultInput } from "./agents/mirror.js"
+import {
+  NIGHTMARE_RPC,
+  MAX_SUBAGENT_CONCURRENCY,
+  validateSettingsPatch,
+  buildStatusSnapshot,
+  clockSet,
+  clockClear,
+  isMirrorRunning,
+  runMirrorNow,
+} from "./settings-rpc.js"
 import {
   forkSession,
   restoreFork,
@@ -44,10 +58,12 @@ import {
   createRunNightmareTool,
   shouldTriggerRunAssess,
   markRunAssessing,
-  isRunConclusionStale,
+  isRunBindingStale,
+  buildAcceptPrompt,
+  openRun,
   MAX_FIX_ROUNDS,
 } from "./agents/pipeline.js"
-import type { SessionFork, RestorePlan, RunRecord } from "./agents/pipeline.js"
+import type { SessionFork, RestorePlan, RunRecord, RunTodoState } from "./agents/pipeline.js"
 import { createClockTools } from "./clock.js"
 import { createSidebarTool } from "./omo.js"
 import {
@@ -62,7 +78,7 @@ import {
   getGitTokenFromEnv,
 } from "./repoOps.js"
 import type { CiTemplateName } from "./repoOps.js"
-import { getPersona, setPersona, buildPersonaDistillInput } from "./persona.js"
+import { getPersona, setPersona, buildPersonaDistillInput, MAX_PERSONA_CHARS, onGlobalPersonaChange } from "./persona.js"
 import {
   getPrefs,
   appendPref,
@@ -99,17 +115,45 @@ export interface NightmareConfig {
   refineAfterAccept?: boolean
   /** 工具结果文本自动记入偏好片段缓冲（默认 true；失败/超限不抛，静默跳过）。 */
   profileAutoCollect: boolean
+  /**
+   * 自动模式（默认 true）：新会话自动建 run 台账，并在该会话首条用户消息末尾
+   * 注入一次接收提示。只对 root 会话生效（子会话有 parentID 一律跳过）。
+   * 关闭：配置 `"autoRun": false` 或 `NIGHTMARE_AUTO_RUN=0`。
+   */
+  autoRun: boolean
+  /**
+   * 子代理并发上限（同时运行数，1..5；总量不封顶，可分批继续开）。
+   * 通过 orchestrator system prompt 注入生效。
+   */
+  subagentConcurrency: number
   /** 画像总结默认目标（默认 both；未设置时走 NIGHTMARE_MIRROR_TARGET 环境变量）。 */
-  mirror?: { target?: MirrorTarget }
+  mirror?: {
+    target?: MirrorTarget
+    /** "providerID/modelID"：Mirror 专用模型；null/缺省 = 继承会话模型。 */
+    model?: string | null
+  }
+  /**
+   * 全局人格（所有会话共享，重启后仍生效）。启动时写入 persona 全局层；
+   * 由 `nightmare_persona_set(scope:"global")` 或 Mirror 回写并持久化。
+   */
+  persona?: string
+  /**
+   * 只注入 orchestrator agent 的 system prompt 的人设提示词（默认 ""）。
+   * 通过 `session.hook("context")` 在出站请求前追加，不改历史、不影响其他 agent。
+   */
+  orchestratorPersona: string
 }
 
 export const DEFAULT_CONFIG: NightmareConfig = {
   budget: { soft: { ...DEFAULT_SOFT }, hard: { ...DEFAULT_HARD } },
   context: { warnAt: 0.7, forceAt: 0.9, action: "ask" },
-  disabledTools: ["question"],
+  disabledTools: [],
   permissions: { mode: "sandbox" },
   autoCommit: false,
-  profileAutoCollect: true,
+  profileAutoCollect: false,
+  autoRun: true,
+  subagentConcurrency: MAX_SUBAGENT_CONCURRENCY,
+  orchestratorPersona: "",
   repo: { maxFiles: 200, maxBytes: 65_536, maxDepth: 5 },
 }
 
@@ -188,7 +232,43 @@ export async function loadConfig(explicit?: Partial<NightmareConfig>): Promise<N
     const v = process.env.NIGHTMARE_PROFILE_AUTOCOLLECT.trim().toLowerCase()
     cfg.profileAutoCollect = !(v === "0" || v === "false" || v === "no" || v === "off")
   }
+  if (process.env.NIGHTMARE_AUTO_RUN !== undefined) {
+    const v = process.env.NIGHTMARE_AUTO_RUN.trim().toLowerCase()
+    cfg.autoRun = !(v === "0" || v === "false" || v === "no" || v === "off")
+  }
   if (explicit) deepMerge(cfg, explicit)
+  // Concurrent subagent cap: integer 1..5; invalid/missing → default (hard cap).
+  {
+    const n = typeof cfg.subagentConcurrency === "number" ? cfg.subagentConcurrency : Number(cfg.subagentConcurrency)
+    cfg.subagentConcurrency =
+      Number.isInteger(n) && n >= 1 && n <= MAX_SUBAGENT_CONCURRENCY ? n : MAX_SUBAGENT_CONCURRENCY
+  }
+  // refuse invalid values instead of injecting garbage or truncating text).
+  const mirrorModelRaw = cfg.mirror?.model
+  if (mirrorModelRaw !== undefined && mirrorModelRaw !== null) {
+    const m = typeof mirrorModelRaw === "string" ? mirrorModelRaw.trim() : ""
+    if (!m) {
+      cfg.mirror = { ...(cfg.mirror ?? {}), model: null }
+    } else if (m.length > 200 || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._:-]+$/.test(m)) {
+      console.warn(`nightmare: mirror.model "${String(mirrorModelRaw).slice(0, 60)}" is not "providerID/modelID" — ignored (inherit session model).`)
+      cfg.mirror = { ...(cfg.mirror ?? {}), model: null }
+    } else {
+      cfg.mirror = { ...(cfg.mirror ?? {}), model: m }
+    }
+  }
+  if (typeof cfg.orchestratorPersona !== "string") {
+    cfg.orchestratorPersona = ""
+  } else if (cfg.orchestratorPersona.length > 4000) {
+    console.warn("nightmare: orchestratorPersona exceeds 4000 chars — refused (never truncated); persona injection disabled until fixed.")
+    cfg.orchestratorPersona = ""
+  }
+  // Global shared persona (seeded into the persona layer at startup).
+  if (typeof cfg.persona !== "string") {
+    cfg.persona = ""
+  } else if (cfg.persona.length > MAX_PERSONA_CHARS) {
+    console.warn("nightmare: persona exceeds 10k chars — ignored (never truncated); distill it first.")
+    cfg.persona = ""
+  }
   // Dual-track budget resolution (new canonical shape).
   // Style detection reads the SOURCES (file fragment / explicit param), not the
   // merged cfg — defaults always inject soft/hard, so post-merge key sniffing
@@ -243,6 +323,43 @@ function deepMerge(dst: Record<string, any>, src: Record<string, any>): void {
       dst[k] = v
     }
   }
+}
+
+// ---------------------------------------------------------------- settings persistence
+//
+// settings.set used to mutate only the in-memory cfg, so every reconnect
+// (process restart → loadConfig) restored factory defaults. Persist the changed
+// subset to the same file loadConfig reads (NIGHTMARE_CONFIG, else cwd file),
+// preserving unknown keys and never dumping resolved defaults over the file.
+
+/** Same precedence as loadConfig: NIGHTMARE_CONFIG, else <cwd>/nightmare.config.json. */
+export function configFilePath(): string {
+  const explicit = process.env.NIGHTMARE_CONFIG?.trim()
+  return explicit ? path.resolve(explicit) : path.join(process.cwd(), "nightmare.config.json")
+}
+
+let configWriteChain: Promise<unknown> = Promise.resolve()
+
+/** Merge a patch into the config file (serialized, unknown keys preserved). Returns the path. */
+export function persistConfigPatch(patch: Record<string, unknown>): Promise<{ path: string }> {
+  const file = configFilePath()
+  const task = async (): Promise<{ path: string }> => {
+    let current: Record<string, unknown> = {}
+    try {
+      const raw = JSON.parse(await fs.readFile(file, "utf8"))
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) current = raw as Record<string, unknown>
+    } catch {
+      current = {} // missing/unreadable → start a fresh file
+    }
+    const merged: Record<string, any> = JSON.parse(JSON.stringify(current))
+    deepMerge(merged, patch)
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, JSON.stringify(merged, null, 2) + "\n", "utf8")
+    return { path: file }
+  }
+  const run = configWriteChain.then(task, task)
+  configWriteChain = run.catch(() => undefined)
+  return run
 }
 
 // ---------------------------------------------------------------- budget gates (dual-track, delegates to budget.ts)
@@ -382,18 +499,41 @@ export const PERMISSIONS_DENYLIST: Array<{ id: string; pattern: RegExp; why: str
   { id: "chmod-R-777", pattern: /\bchmod\b[^;|&]*-R[^;|&]*777/, why: "chmod -R 777 (recursive world-writable)" },
 ]
 
-/** Collect command-like text from a before-gate payload (capped, read-only). */
-export function extractCommandText(p: Record<string, unknown>): string {
+/**
+ * Collect command-like text from a before-gate payload (capped, read-only).
+ *
+ * Scope guard: file-writing tools carry arbitrary CONTENT (docs/code that may
+ * legitimately quote a dangerous command). Scanning that content produced
+ * false positives (writing a doc that quotes a root-delete command was
+ * refused). So:
+ * - `command` / `cmd` / `script` are always scanned (any tool);
+ * - the generic fields + whole-payload fallback are scanned only for
+ *   command-shaped tool names (or an unknown name), never for nightmare_* tools.
+ */
+const SHELLISH_TOOL_RE = /(^|[._-])(bash|shell|sh|zsh|exec|execute|command|cmd|terminal|console|run|spawn|process|subprocess)([._-]|$)/i
+
+export function extractCommandText(p: Record<string, unknown>, toolName?: string): string {
+  const name = typeof toolName === "string" ? toolName.trim() : ""
   const parts: string[] = []
-  for (const k of ["command", "cmd", "script", "input", "args", "text", "toolInput", "params"]) {
+  for (const k of ["command", "cmd", "script"]) {
     const v = (p as Record<string, unknown>)[k]
     if (typeof v === "string" && v) parts.push(v)
     else if (v && typeof v === "object") {
       try { parts.push(JSON.stringify(v)) } catch { /* ignore */ }
     }
   }
-  // Fallback: whole payload (covers host-native bash/exec shapes we do not enumerate).
-  try { parts.push(JSON.stringify(p)) } catch { /* ignore */ }
+  const shellish = !name || SHELLISH_TOOL_RE.test(name)
+  if (shellish && !name.startsWith("nightmare_")) {
+    for (const k of ["input", "args", "text", "toolInput", "params"]) {
+      const v = (p as Record<string, unknown>)[k]
+      if (typeof v === "string" && v) parts.push(v)
+      else if (v && typeof v === "object") {
+        try { parts.push(JSON.stringify(v)) } catch { /* ignore */ }
+      }
+    }
+    // Fallback: whole payload (covers host-native bash/exec shapes we do not enumerate).
+    try { parts.push(JSON.stringify(p)) } catch { /* ignore */ }
+  }
   return parts.join("\n").slice(0, 8_192)
 }
 
@@ -402,7 +542,56 @@ export function matchDenyReason(text: string): string | null {
     d.pattern.lastIndex = 0
     if (d.pattern.test(text)) return `${d.id}: ${d.why}`
   }
+  // Semantic rm check: catches variants the regexes miss (quoted/braced $HOME,
+  // trailing "~/", split -r -f). Token-level, so it cannot be dodged by
+  // reordering flags or adding quotes.
+  if (rmTargetsRootOrHome(text)) return "rm-rf-root: rm -rf on / or ~ ($HOME)"
   return null
+}
+
+const RM_FLAG_RECURSIVE = /^--recursive$|^-[A-Za-z]*[rR][A-Za-z]*$/
+const RM_FLAG_FORCE = /^--force$|^-[A-Za-z]*f[A-Za-z]*$/
+
+function normalizeRmTarget(token: string): string {
+  return token
+    .replace(/["']/g, "")
+    .replace(/\\/g, "")
+    .replace(/\/+/g, "/")
+    .replace(/\/\.(?=\/|$)/g, "")
+}
+
+function isRootOrHomeTarget(token: string): boolean {
+  const t = normalizeRmTarget(token)
+  return (
+    t === "/" || t === "/*" || t === "~" || t === "~/" ||
+    t === "$HOME" || t === "$HOME/" || t === "${HOME}" || t === "${HOME}/"
+  )
+}
+
+/** True when any `rm` invocation has recursive+force and targets / or the home root. */
+function rmTargetsRootOrHome(text: string): boolean {
+  const re = /\brm\b([^;|&\n]*)/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    const tokens = m[1].trim().split(/\s+/).filter(Boolean)
+    if (tokens.length === 0) continue
+    let recursive = false
+    let force = false
+    let flagsEnded = false
+    const targets: string[] = []
+    for (const raw of tokens) {
+      const t = raw.replace(/^["']+|["']+$/g, "")
+      if (!flagsEnded && t === "--") { flagsEnded = true; continue }
+      if (!flagsEnded && t.startsWith("-") && t !== "-") {
+        if (RM_FLAG_RECURSIVE.test(t)) recursive = true
+        if (RM_FLAG_FORCE.test(t)) force = true
+      } else {
+        targets.push(t)
+      }
+    }
+    if (recursive && force && targets.some(isRootOrHomeTarget)) return true
+  }
+  return false
 }
 
 export function deniedMessage(reason: string): string {
@@ -539,6 +728,97 @@ function getFixRounds(sessionID: string): number {
   return fixRoundsBySession.get(sessionID) ?? 0
 }
 
+// ---- per-session plugin switch (in-memory, ≤50 sessions) ------------------
+// Disabled = the plugin stops acting on that session: budget/context/disabledTools
+// gates are skipped (the destructive-command DENYLIST is still enforced), Mirror
+// and profile auto-collect are off, auto-run is off, and every nightmare_* tool
+// except nightmare_session_control is refused.
+const sessionDisabled = new Set<string>()
+
+export function isSessionDisabled(sessionID: string): boolean {
+  return sessionDisabled.has(sessionID || "default")
+}
+
+export function setSessionDisabled(sessionID: string, disabled: boolean): boolean {
+  const sid = sessionID || "default"
+  if (!disabled) {
+    sessionDisabled.delete(sid)
+    return false
+  }
+  sessionDisabled.delete(sid)
+  sessionDisabled.add(sid)
+  while (sessionDisabled.size > 50) {
+    const oldest = sessionDisabled.values().next().value as string | undefined
+    if (oldest === undefined) break
+    sessionDisabled.delete(oldest)
+  }
+  return true
+}
+
+// ---- auto mode: one run ledger per new root session ----------------------
+// session.created → beginAutoRun; first user prompt → takeAutoRunPrompt (inject
+// once). Child sessions (parentID) are never auto-started.
+const autoRunPending = new Set<string>()
+
+/** Real todo state for accept/compare/stale — the single source of truth. */
+export function runTodoStateOf(sessionID: string): RunTodoState | null {
+  const sid = sessionID || "default"
+  const l = defaultTodoStore.getList(sid)
+  if (!l) return null
+  return {
+    objective: l.objective,
+    total: l.items.length,
+    pending: l.items.filter((i) => i.status !== "done" && i.status !== "skipped").length,
+    cleared: defaultTodoStore.isCleared(sid),
+    closed: l.closed,
+    revision: l.revision,
+  }
+}
+
+/** Create the auto run ledger for a new root session (idempotent, never throws). */
+export function beginAutoRun(cfg: NightmareConfig, sessionID: string): boolean {
+  const sid = sessionID || "default"
+  if (!cfg.autoRun || isSessionDisabled(sid)) return false
+  if (runBySession.has(sid)) return false
+  try {
+    touchCappedMap(runBySession, sid, openRun(sid, forkTodoSession(cfg, sid)))
+    autoRunPending.delete(sid)
+    autoRunPending.add(sid)
+    while (autoRunPending.size > 50) {
+      const oldest = autoRunPending.values().next().value as string | undefined
+      if (oldest === undefined) break
+      autoRunPending.delete(oldest)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Consume the one-time accept prompt for a session (null = nothing to inject).
+ * The caller appends the returned text to the first user prompt.
+ */
+export function takeAutoRunPrompt(sessionID: string): string | null {
+  const sid = sessionID || "default"
+  if (!autoRunPending.delete(sid)) return null
+  if (isSessionDisabled(sid)) return null
+  const run = runBySession.get(sid)
+  if (!run) return null
+  try {
+    return buildAcceptPrompt(run.runID)
+  } catch {
+    return null
+  }
+}
+
+/** Drop the session's run ledger + pending injection (tools/switch use). */
+export function clearAutoRun(sessionID: string): void {
+  const sid = sessionID || "default"
+  autoRunPending.delete(sid)
+  runBySession.delete(sid)
+}
+
 export interface ClearedAssessResult {
   triggered: boolean
   verdict: AssesserVerdict | null
@@ -589,7 +869,15 @@ export function autoAssessIfCleared(
 export function forkTodoSession(cfg: NightmareConfig, sessionID: string): SessionFork {
   const sid = sessionID || "default"
   const todos = defaultTodoStore.list(sid).map((i) => ({ id: i.id, title: i.title, done: i.status === "done" }))
-  const pipe = forkSession(sid, getUsageStats(sid), todos, JSON.stringify(cfg))
+  // Snapshot the authoritative usage (host cumulative when known), never the
+  // estimate-only counter pair, so the fork record agrees with the budget row.
+  const auth = getAuthoritativeUsage(sid)
+  const pipe = forkSession(
+    sid,
+    { tokens: auth.tokens, usd: auth.usd, compacts: getCompactCount(sid) },
+    todos,
+    JSON.stringify(cfg),
+  )
   touchCappedMap(forkBySession, sid, { pipe, todo: defaultTodoStore.snapshot(sid) })
   return pipe
 }
@@ -650,6 +938,10 @@ function numArg(v: unknown, fb: number): number {
 
 async function buildNightmare(host: unknown, instanceDir: string) {
   const cfg = await loadConfig()
+  // Global persona is all-session shared and must survive reconnects: seed it
+  // from config, then persist any later global write (tool or Mirror) back.
+  setPersona(cfg.persona ?? "")
+  onGlobalPersonaChange((text) => { void persistConfigPatch({ persona: text }).catch(() => undefined) })
   const dirOf = (ctxDir?: string) =>
     ctxDir ?? (host as { directory?: string })?.directory ?? instanceDir ?? process.cwd()
   // Assesser config: explicit NightmareConfig value wins; otherwise env/default
@@ -669,6 +961,431 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   // soft-exceeded → "warn", else "ok" (only "ok" counts as budget-sufficient).
   const dualProbe = (sid: string) => dualProbeVerdict(cfg, sid)
   const sidOf = (ctx: { sessionID?: string }) => strArg(ctx.sessionID, "default")
+
+  // ---- dynamic tool defs (assess + mirror): rebuilt by settings.set so the
+  // TUI overlay takes real effect on the registered tools (see
+  // refreshDynamicTools). Factory snapshots are recreated, never mutated.
+  const readDistill = (sid: string) => pendingDistill(sid, getPersona())
+  const applyResult = (sid: string, r: MirrorResultInput) => applyMirrorResult(sid, r)
+  const buildDynamicTools = (): Record<string, ToolDef> => ({
+    nightmare_assess: createAssesserTool(dualProbe, assesserCfg),
+    nightmare_mirror: createMirrorTool(readDistill, applyResult, mirrorCfg),
+  })
+  const dynamicTools = buildDynamicTools()
+
+  // Server-side session host for Mirror (same-session generate, no child
+  // sessions). Bound late against the live host object.
+  const mirrorHostOf = (hostObj: unknown): { generate: (input: { sessionID: string; prompt: string }) => Promise<{ text: string }>; context: (input: { sessionID: string }) => Promise<unknown> } | null => {
+    try {
+      const session = (hostObj as { session?: unknown } | null)?.session
+      if (!session || typeof session !== "object") return null
+      const s = session as Record<string, unknown>
+      if (typeof s.generate !== "function" || typeof s.context !== "function") return null
+      return {
+        generate: (input) => (s.generate as (i: unknown) => Promise<{ text: string }>)(input),
+        context: (input) => (s.context as (i: unknown) => Promise<unknown>)(input),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  // ---- authoritative host usage (OpenCode v2.0.26) ----------------------
+  // `ctx.session.get({sessionID})` returns SessionInfo with the host's
+  // CUMULATIVE { cost, tokens } (same buckets as session.usage.updated and
+  // @slkiser/opencode-quota: input/output/reasoning/cache.read/cache.write).
+  // This is the only source the budget gate trusts on v2; tool events carry
+  // NO token fields (verified in @opencode/plugin/dist/promise/tool.d.ts), so
+  // their len/4 text estimate is never fed to the budget while this host
+  // capability exists.
+  type HostSessionGet = (input: unknown) => Promise<unknown>
+  const hostSessionGet: HostSessionGet | null = (() => {
+    try {
+      const session = (host as { session?: { get?: unknown } } | null)?.session
+      const fn = session?.get
+      return typeof fn === "function" ? (fn as HostSessionGet).bind(session) : null
+    } catch {
+      return null
+    }
+  })()
+  const hostUsageCapable = hostSessionGet !== null
+  const HOST_USAGE_TTL_MS = 2000
+  const hostUsageSyncedAt = new Map<string, number>()
+  const hostUsageInflight = new Map<string, Promise<boolean>>()
+
+  const sessionUsageInfo = async (sid: string): Promise<unknown> => {
+    if (hostSessionGet) {
+      try {
+        return await hostSessionGet({ sessionID: sid })
+      } catch {
+        /* try the legacy path shape below */
+      }
+      try {
+        return await hostSessionGet({ path: { id: sid } })
+      } catch {
+        /* fall through to client.session.get shapes */
+      }
+    }
+    return callSessionGet(host, sid)
+  }
+
+  /** Hydrate the host cumulative snapshot (TTL + singleflight). Never throws. */
+  const syncHostUsage = (sid: string, force = false): Promise<boolean> => {
+    const id = sid || "default"
+    if (!hostUsageCapable) return Promise.resolve(false)
+    const now = Date.now()
+    const last = hostUsageSyncedAt.get(id) ?? 0
+    if (!force && now - last < HOST_USAGE_TTL_MS && getHostUsage(id)) return Promise.resolve(true)
+    const inflight = hostUsageInflight.get(id)
+    if (inflight) return inflight
+    const run = (async (): Promise<boolean> => {
+      try {
+        const info = await sessionUsageInfo(id)
+        const rec = isRecord(info) ? info : null
+        const tokens = rec && isRecord(rec.tokens) ? rec.tokens : null
+        // No token object = host has no measurement; never record a fake 0.
+        if (!tokens) return false
+        const cost = rec && typeof rec.cost === "number" ? rec.cost : 0
+        recordHostUsage(id, cost, tokens)
+        hostUsageSyncedAt.set(id, Date.now())
+        while (hostUsageSyncedAt.size > 50) {
+          const oldest = hostUsageSyncedAt.keys().next().value as string | undefined
+          if (oldest === undefined) break
+          hostUsageSyncedAt.delete(oldest)
+        }
+        return true
+      } catch {
+        return false
+      } finally {
+        hostUsageInflight.delete(id)
+      }
+    })()
+    hostUsageInflight.set(id, run)
+    return run
+  }
+
+  // ---- per-model usage (quota-style breakdown) ---------------------------
+  // SessionInfo only carries session totals. Per-model rows come from the
+  // session history: each assistant message records `model` + `tokens`/`cost`.
+  // Read-only scan with a short TTL; failures degrade to the last good scan.
+  type HostContextFn = (input: { sessionID: string }) => Promise<unknown>
+  const hostContext: HostContextFn | null = (() => {
+    try {
+      const session = (host as { session?: { context?: unknown } } | null)?.session
+      const fn = session?.context
+      return typeof fn === "function" ? (fn as HostContextFn).bind(session) : null
+    } catch {
+      return null
+    }
+  })()
+  const MODELS_TTL_MS = 4000
+  interface ModelsScan { ok: boolean; at: number; rows: ModelUsageLine[] }
+  const modelsCache = new Map<string, ModelsScan>()
+  const collectModels = async (sid: string, force = false): Promise<ModelsScan | null> => {
+    const id = sid || "default"
+    const cached = modelsCache.get(id)
+    if (!force && cached && Date.now() - cached.at < MODELS_TTL_MS) return cached
+    if (!hostContext) return cached ?? null
+    try {
+      const messages = await hostContext({ sessionID: id })
+      const rec: ModelsScan = { ok: true, at: Date.now(), rows: aggregateModelUsage(messages) }
+      touchCappedMap(modelsCache, id, rec)
+      return rec
+    } catch {
+      return cached ?? null
+    }
+  }
+
+  // Re-register rebuilt assess/mirror defs after a settings.set mutation.
+  // Discovers live tool ids by name (never assumes the id scheme); anything
+  // not found is reported, never silently claimed as applied.
+  const refreshDynamicTools = async (): Promise<{ refreshed: string[]; missing: string[] }> => {
+    const rebuilt = buildDynamicTools()
+    for (const [name, def] of Object.entries(rebuilt)) {
+      tools[name] = def
+      dynamicTools[name] = def
+    }
+    const refreshed: string[] = []
+    const missing: string[] = []
+    try {
+      const toolApi = (host as { tool?: { transform?: unknown; reload?: () => Promise<void> } }).tool
+      type RefreshEditor = {
+        list: () => Array<{ id: string; name?: string }>
+        update: (id: string, fn: (tool: Record<string, unknown>) => void) => void
+        add: (tool: Record<string, unknown>) => void
+      }
+      const transform = toolApi?.transform as unknown as ((cb: (editor: RefreshEditor) => void) => Promise<unknown>) | undefined
+      if (typeof transform !== "function") {
+        for (const name of Object.keys(rebuilt)) missing.push(name)
+        return { refreshed, missing }
+      }
+      await transform((editor) => {
+        for (const [name, def] of Object.entries(rebuilt)) {
+          const wrap = async (input: unknown, context: { sessionID?: string }) =>
+            toToolResult(
+              await def.execute(asRecord(input), { directory: instanceDir, sessionID: context.sessionID }),
+            )
+          const found = editor.list().find((t) => t.name === name || t.id === name)
+          if (found) {
+            editor.update(found.id, (tool) => {
+              tool.description = def.description
+              tool.input = def.args
+              tool.execute = wrap
+            })
+            refreshed.push(name)
+          } else {
+            editor.add({ name, description: def.description, input: def.args, execute: wrap })
+            refreshed.push(`${name} (added)`)
+          }
+        }
+      })
+      try {
+        await toolApi?.reload?.()
+      } catch { /* reload best-effort */ }
+    } catch {
+      for (const name of Object.keys(rebuilt)) if (!refreshed.includes(name)) missing.push(name)
+    }
+    return { refreshed, missing }
+  }
+
+  const liveSettingsSnapshot = () => ({
+    permissionsMode: cfg.permissions.mode,
+    refineAfterAccept: assesserCfg.refineAfterAccept,
+    mirrorTarget: mirrorCfg.defaultTarget,
+    mirrorModel: typeof cfg.mirror?.model === "string" && cfg.mirror.model.trim() ? cfg.mirror.model.trim() : null,
+    orchestratorPersona: cfg.orchestratorPersona ?? "",
+    subagentConcurrency: cfg.subagentConcurrency,
+    budget: cfg.budget,
+    context: cfg.context,
+  })
+
+  // Mirror with a dedicated model. v2.0.26 `session.generate` has NO model
+  // field, so the only accurate path is a CHILD session created with that
+  // model (nested under the parent), generate, then remove it. Only used when
+  // the user configures `mirror.model`; default stays same-session (no child
+  // session ever created). Failure falls back to the session model once.
+  const mirrorModelWarned = new Set<string>()
+  // Child sessions created solely for a mirror-model run. Their own
+  // execution.succeeded must NEVER trigger another Mirror (recursion guard).
+  const mirrorChildSessions = new Set<string>()
+  const trackMirrorChild = (sid: string): void => {
+    mirrorChildSessions.add(sid)
+    while (mirrorChildSessions.size > 50) {
+      const oldest = mirrorChildSessions.values().next().value as string | undefined
+      if (oldest === undefined) break
+      mirrorChildSessions.delete(oldest)
+    }
+  }
+  const generateMirrorWithModel = async (
+    session: Record<string, unknown>,
+    sid: string,
+    prompt: string,
+    modelRef: string,
+  ): Promise<{ text: string }> => {
+    const { create, remove } = session
+    const generate = session.generate
+    if (typeof create !== "function" || typeof remove !== "function" || typeof generate !== "function") {
+      throw new Error("host lacks session.create/remove")
+    }
+    const slash = modelRef.indexOf("/")
+    if (slash <= 0) throw new Error(`invalid mirror model ref "${modelRef}"`)
+    const providerID = modelRef.slice(0, slash)
+    const id = modelRef.slice(slash + 1)
+    const created = await (create as (i: unknown) => Promise<unknown>).call(session, {
+      parentID: sid,
+      model: { providerID, id },
+      title: "nightmare-mirror",
+    })
+    const rec = isRecord(created) ? created : null
+    const childID = rec && typeof rec.sessionID === "string"
+      ? rec.sessionID
+      : rec && typeof rec.id === "string" ? rec.id : ""
+    if (!childID) throw new Error("session.create returned no session id")
+    trackMirrorChild(childID)
+    try {
+      const out = await (generate as (i: unknown) => Promise<unknown>).call(session, { sessionID: childID, prompt })
+      const text = isRecord(out) && typeof out.text === "string" ? out.text : ""
+      return { text }
+    } finally {
+      try {
+        await (remove as (i: unknown) => Promise<unknown>).call(session, { sessionID: childID })
+      } catch {
+        /* best-effort cleanup; a leftover child session is reported by the host, not hidden */
+      }
+      mirrorChildSessions.delete(childID)
+    }
+  }
+
+  // Single entry for automatic + RPC-triggered Mirror: singleflight inside
+  // runMirrorNow dedupes; reads live cfg so settings.set takes effect.
+  const triggerMirror = async (sid: string): Promise<{ ok: boolean; state: string; note: string }> => {
+    const id = sid || "default"
+    if (isMirrorRunning(id)) return { ok: false, state: "running", note: "mirror already running for this session" }
+    const mh = mirrorHostOf(host)
+    if (!mh) return { ok: false, state: "failed", note: "host session.generate/context unavailable on this host" }
+    const modelRef = typeof cfg.mirror?.model === "string" ? cfg.mirror.model.trim() : ""
+    const hostSession = (host as { session?: Record<string, unknown> } | null)?.session
+    const routed = modelRef && hostSession
+      ? {
+          ...mh,
+          generate: async (input: { sessionID: string; prompt: string }) => {
+            try {
+              return await generateMirrorWithModel(hostSession, input.sessionID, input.prompt, modelRef)
+            } catch (err) {
+              if (!mirrorModelWarned.has(id)) {
+                mirrorModelWarned.add(id)
+                const msg = err instanceof Error ? err.message : String(err)
+                console.warn(`nightmare: mirror model "${modelRef}" unavailable (${msg}) — falling back to the session model.`)
+              }
+              return mh.generate(input)
+            }
+          },
+        }
+      : mh
+    const res = await runMirrorNow(routed, { hard: cfg.budget.hard, mirrorTarget: mirrorCfg.defaultTarget }, id)
+    return { ok: res.ok, state: res.state, note: res.note }
+  }
+
+  // RPC handlers: the only writer path for TUI-driven changes. Every handler
+  // resolves (envelope with ok:false on error) — never throws into the host.
+  const statusSnapshotFor = (sid: string, models?: ModelsScan | null): unknown =>
+    buildStatusSnapshot({
+      sessionID: sid,
+      soft: cfg.budget.soft,
+      hard: cfg.budget.hard,
+      warnAt: cfg.context.warnAt,
+      forceAt: cfg.context.forceAt,
+      action: cfg.context.action,
+      disabled: isSessionDisabled(sid),
+      models: models?.rows,
+      modelsSource: models && models.ok ? "host" : "none",
+      modelsAt: models?.at ?? null,
+    })
+
+  const rpcHandlers = {
+    "settings.get": async (): Promise<unknown> => ({ ok: true, snapshot: liveSettingsSnapshot() }),
+    "settings.set": async (input: unknown): Promise<unknown> => {
+      const v = validateSettingsPatch(input, cfg.context)
+      const applied: string[] = []
+      if (v.permissionsMode) {
+        cfg.permissions = { mode: v.permissionsMode }
+        applied.push("permissionsMode")
+      }
+      if (v.refineAfterAccept !== undefined) {
+        cfg.refineAfterAccept = v.refineAfterAccept
+        assesserCfg.refineAfterAccept = v.refineAfterAccept
+        applied.push("refineAfterAccept")
+      }
+      if (v.mirrorTarget) {
+        cfg.mirror = { ...(cfg.mirror ?? {}), target: v.mirrorTarget }
+        mirrorCfg.defaultTarget = v.mirrorTarget
+        applied.push("mirrorTarget")
+      }
+      if (v.mirrorModel !== undefined) {
+        cfg.mirror = { ...(cfg.mirror ?? {}), model: v.mirrorModel }
+        applied.push("mirrorModel")
+      }
+      if (v.orchestratorPersona !== undefined) {
+        cfg.orchestratorPersona = v.orchestratorPersona
+        applied.push("orchestratorPersona")
+      }
+      if (v.subagentConcurrency !== undefined) {
+        cfg.subagentConcurrency = v.subagentConcurrency
+        applied.push("subagentConcurrency")
+      }
+      if (v.budgetSoft || v.budgetHard) {
+        cfg.budget = clampDualBudget(v.budgetSoft ?? cfg.budget.soft, v.budgetHard ?? cfg.budget.hard)
+        applied.push("budget")
+      }
+      if (v.context) {
+        cfg.context = v.context
+        applied.push("context")
+      }
+      // Persist the changed subset so a reconnect cannot restore factory
+      // defaults. Best-effort: in-memory mutation already succeeded; a failed
+      // write is reported honestly (persisted:false) instead of pretending.
+      const persistPatch: Record<string, unknown> = {}
+      if (v.permissionsMode) persistPatch.permissions = { mode: v.permissionsMode }
+      if (v.refineAfterAccept !== undefined) persistPatch.refineAfterAccept = v.refineAfterAccept
+      if (v.mirrorTarget !== undefined || v.mirrorModel !== undefined) {
+        const mirror: Record<string, unknown> = {}
+        if (v.mirrorTarget !== undefined) mirror.target = v.mirrorTarget
+        if (v.mirrorModel !== undefined) mirror.model = v.mirrorModel
+        persistPatch.mirror = mirror
+      }
+      if (v.orchestratorPersona !== undefined) persistPatch.orchestratorPersona = v.orchestratorPersona
+      if (v.budgetSoft || v.budgetHard) {
+        persistPatch.budget = { soft: cfg.budget.soft, hard: cfg.budget.hard }
+      }
+      if (v.context) persistPatch.context = cfg.context
+      if (v.subagentConcurrency !== undefined) persistPatch.subagentConcurrency = cfg.subagentConcurrency
+      let persisted = true
+      let persistError: string | undefined
+      if (Object.keys(persistPatch).length > 0) {
+        try {
+          await persistConfigPatch(persistPatch)
+        } catch (e) {
+          persisted = false
+          persistError = e instanceof Error ? e.message : String(e)
+        }
+      }
+      const tools = await refreshDynamicTools()
+      return {
+        ok: true,
+        applied,
+        rejected: v.rejected,
+        persisted,
+        configPath: configFilePath(),
+        ...(persistError ? { persistError } : {}),
+        toolsRefreshed: tools.refreshed,
+        toolsMissing: tools.missing,
+        snapshot: liveSettingsSnapshot(),
+      }
+    },
+    "status.get": async (input: unknown): Promise<unknown> => {
+      const sid = isRecord(input) && typeof input.sessionID === "string" && input.sessionID ? input.sessionID : "default"
+      // Hydrate from the host first: a plugin loaded mid-session (or a TUI
+      // opened before any new usage event) must still show host token totals
+      // for existing history, not "—". Failure degrades to the honest
+      // unknown/fallback path inside buildStatusSnapshot.
+      try {
+        await syncHostUsage(sid, false)
+      } catch {
+        /* unknown stays unknown; never fabricate 0 */
+      }
+      const models = await collectModels(sid, false)
+      return {
+        ok: true,
+        status: statusSnapshotFor(sid, models),
+      }
+    },
+    "session.set": async (input: unknown): Promise<unknown> => {
+      const rec = isRecord(input) ? input : {}
+      const sid = typeof rec.sessionID === "string" && rec.sessionID ? rec.sessionID : "default"
+      if (typeof rec.disabled !== "boolean") {
+        return { ok: false, error: "session.set needs { disabled: boolean }" }
+      }
+      const disabled = setSessionDisabled(sid, rec.disabled)
+      // Restore the user's original behaviour for this session: the auto-run
+      // ledger/injection is dropped, so nothing of the plugin remains active.
+      if (disabled) clearAutoRun(sid)
+      // Task says server-first: the reply carries the confirmed snapshot so the
+      // TUI only flips the switch when the server actually applied it.
+      try {
+        await syncHostUsage(sid, false)
+      } catch {
+        /* unknown stays unknown */
+      }
+      const models = await collectModels(sid, false)
+      return { ok: true, sessionID: sid, disabled, restored: disabled, snapshot: statusSnapshotFor(sid, models) }
+    },
+    "clock.set": async (input: unknown): Promise<unknown> => clockSet(input),
+    "clock.clear": async (input: unknown): Promise<unknown> => clockClear(input),
+    "mirror.trigger": async (input: unknown): Promise<unknown> => {
+      const sid = isRecord(input) && typeof input.sessionID === "string" && input.sessionID ? input.sessionID : "default"
+      return triggerMirror(sid)
+    },
+  }
 
   const tools: Record<string, ToolDef> = {
     nightmare_git_status: {
@@ -868,19 +1585,47 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       execute: async (_a, ctx) => commitPreview(dirOf(ctx.directory)),
     },
     // ---- agents lane: assess + testflight + mirror (verdict/report/summary only, no auto-spawn) ----
-    nightmare_assess: createAssesserTool(dualProbe, assesserCfg),
+    nightmare_assess: dynamicTools.nightmare_assess,
     nightmare_testflight: createTestflightTool((ctxDir) => dirOf(ctxDir)),
-    nightmare_mirror: createMirrorTool(
-      (sid) => pendingDistill(sid, getPersona(sid)),
-      (sid, r) => applyMirrorResult(sid, r),
-      mirrorCfg,
-    ),
+    nightmare_mirror: dynamicTools.nightmare_mirror,
     // ---- run 台账 lane: /run_nightmare 数据台账（start/accept/compare/resume/report 纯数据层，不调模型不起 agent）----
     nightmare_run: createRunNightmareTool({
       fork: (sid) => forkTodoSession(cfg, sid), // 复用既有 todo/usage/配置快照
       probe: (sid) => dualProbeVerdict(cfg, sid), // 复用既有 dualProbe（hard→stop 才阻断）
-      revision: (sid) => defaultTodoStore.revision(sid), // 结论 stale 判定
+      todos: (sid) => runTodoStateOf(sid), // accept/compare 的真实列表校验（缺失即 fail-closed）
+      revision: (sid) => defaultTodoStore.revision(sid), // 仅 lineage 守卫
+      getRun: (sid) => runBySession.get(sid) ?? null, // run 省略时回退会话台账（compare/report/resume）
     }),
+    // ---- per-session switch: turn the plugin off for one conversation ----
+    nightmare_session_control: {
+      description:
+        "Per-session plugin switch. op=disable stops all nightmare behaviour for this session (budget/context gates, Mirror, auto-run) and refuses other nightmare_* tools; the destructive-command denylist stays enforced. op=enable turns it back on. op=status reads the flag.",
+      args: {
+        type: "object",
+        properties: { op: { type: "string", enum: ["disable", "enable", "status"] } },
+        required: ["op"],
+      },
+      execute: async (a, ctx) => {
+        const sid = sidOf(ctx as { sessionID?: string })
+        const op = strArg(a.op)
+        if (op === "disable") {
+          const disabled = setSessionDisabled(sid, true)
+          // Restore original behaviour: drop the auto ledger + pending injection.
+          clearAutoRun(sid)
+          return { sessionID: sid, disabled, restored: true }
+        }
+        if (op === "enable") return { sessionID: sid, disabled: setSessionDisabled(sid, false) }
+        if (op === "status") {
+          return {
+            sessionID: sid,
+            disabled: isSessionDisabled(sid),
+            autoRun: cfg.autoRun,
+            run: runBySession.get(sid) ?? null,
+          }
+        }
+        throw new Error(`nightmare: illegal session op "${op.slice(0, 16)}" (disable|enable|status).`)
+      },
+    },
     // ---- todo lane: fail-closed list; setStatus clearing triggers auto-assess ----
     nightmare_todo_create: {
       description: "Create the session goal list (single active list). Forks usage/todo/config into memory first.",
@@ -901,8 +1646,11 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         touchCappedMap(forkBySession, sid, { pipe: fork, todo: preTodo })
         // New list ⇒ prior fix-round accounting is stale.
         fixRoundsBySession.delete(sid)
-        // New list ⇒ new revision lineage: prior run conclusions are stale.
-        runBySession.delete(sid)
+        // New list ⇒ new revision lineage: settled run conclusions are stale and dropped.
+        // Keep a stage=forked run: it is the /run_nightmare intake handle
+        // (start → todo_create → accept must survive this call).
+        const priorRun = runBySession.get(sid)
+        if (priorRun && priorRun.stage !== "forked") runBySession.delete(sid)
         return { list, forked: true, forkNote: fork.note }
       },
     },
@@ -960,7 +1708,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
               verdict: null,
               decision: "needs-assess",
               fixRoundsUsed: getFixRounds(sid),
-              stale: isRunConclusionStale(marked, defaultTodoStore.revision(sid)),
+              stale: isRunBindingStale(marked, runTodoStateOf(sid)),
               reason:
                 `todo cleared at revision ${defaultTodoStore.revision(sid)} — run "${marked.runID}" marked assessing; ` +
                 `call nightmare_run compare with { match, gaps[] } for a real verdict (hard-budget gate decides fix/stop); ` +
@@ -968,8 +1716,9 @@ async function buildNightmare(host: unknown, instanceDir: string) {
             },
           }
         }
-        // 非 run（或 run 已终态/已 assess 且 revision 已漂移）：旧结论失效即丢弃，沿旧自动验收。
-        if (run && isRunConclusionStale(run, defaultTodoStore.revision(sid))) {
+        // 非 run（或 run 已终态）：只有绑定真的失效（列表关闭/objective 替换/lineage 回退）
+        // 才丢弃；正常的 setStatus 递增不再误删。
+        if (run && isRunBindingStale(run, runTodoStateOf(sid))) {
           runBySession.delete(sid)
         }
         return { item, cleared, assess: autoAssessIfCleared(cfg, assesserCfg, sid) }
@@ -1005,9 +1754,22 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       execute: async (_a, ctx) => getPersona(sidOf(ctx as { sessionID?: string })),
     },
     nightmare_persona_set: {
-      description: "Overwrite persona for this session (over-limit refused with distill hint, never truncated).",
-      args: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
-      execute: async (a, ctx) => setPersona(strArg(a.text), sidOf(ctx as { sessionID?: string })),
+      description: "Overwrite persona. scope=global (default) writes the all-session shared persona and persists it across reconnects; scope=session writes only this session's override. Over-limit refused (distill first), never truncated.",
+      args: {
+        type: "object",
+        properties: { text: { type: "string" }, scope: { type: "string", enum: ["global", "session"] } },
+        required: ["text"],
+      },
+      execute: async (a, ctx) => {
+        const sid = sidOf(ctx as { sessionID?: string })
+        const scope = a.scope === "session" ? "session" : "global"
+        const text = strArg(a.text)
+        const out = setPersona(text, scope === "session" ? sid : undefined)
+        if (scope === "global") {
+          await persistConfigPatch({ persona: out }).catch(() => undefined)
+        }
+        return { persona: out, scope }
+      },
     },
     nightmare_prefs_get: {
       description: "Read merged preferences (global + session overlay, session keys win).",
@@ -1093,6 +1855,8 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     }
   }
 
+  const fallbackWarned = new Set<string>()
+
   const onEvent = async ({ event }: { event: { type: string; properties?: Record<string, unknown> } }) => {
       const p = event.properties ?? {}
       const toolName = strArg(p.tool ?? p.name)
@@ -1100,12 +1864,23 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         const sessionID = strArg(p.sessionID, "default")
         // 0) Destructive-command denylist FIRST — enforced in both
         // sandbox and full modes; full CANNOT bypass. Payload-based only.
-        const denyReason = matchDenyReason(extractCommandText(p as Record<string, unknown>))
+        const denyReason = matchDenyReason(extractCommandText(p as Record<string, unknown>, toolName))
         if (denyReason) {
           throw new Error(deniedMessage(denyReason))
         }
+        // Per-session switch: everything except the denylist above is off.
+        if (isSessionDisabled(sessionID)) return
         // Dual-track: killed sessions refused first (incl. commit).
         assertNotKilled(sessionID)
+        // Host usage hydration BEFORE the gate (TTL + singleflight). The host
+        // snapshot is cumulative and authoritative; without it a mid-session
+        // plugin reload would gate on an empty counter. Failures stay unknown
+        // (gate open, never fabricated usage).
+        try {
+          await syncHostUsage(sessionID, false)
+        } catch {
+          /* unknown stays unknown */
+        }
         const hard = checkHard(cfg.budget.hard, sessionID)
         if (hard.exceeded) {
           throw new Error(hard.text)
@@ -1137,14 +1912,23 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       }
       if (event.type === "tool.execute.after") {
         const sessionID = strArg(p.sessionID, "default")
-        const found = extractUsageFromEvent(p as Record<string, unknown>)
-        recordUsage(sessionID, found.tokens, found.usd)
-        // Honest labeling: estimated/unknown values are "~approx", never exact.
-        // A placeholder 0 with unknown=true must not be read as "used 0".
-        if (found.unknown) {
-          console.warn(`nightmare: usage for session "${sessionID}" has no host token field — recorded 0 as unknown placeholder (~approx, not exact).`)
-        } else if (found.estimated) {
-          console.warn(`nightmare: usage for session "${sessionID}" estimated ~${found.tokens} tokens (len/4 heuristic, ~approx).`)
+        // Per-session switch: no measurement, no sticky-kill warning, no profile
+        // auto-collect while the plugin is off for this session.
+        if (isSessionDisabled(sessionID)) return
+        // v2.0.26 `execute.after` has NO token fields. Tool output text is
+        // not usage, and even numeric-looking output is not a token count.
+        // While the host exposes session.get, the cumulative host snapshot is
+        // the ONLY usage source — nothing is recorded from tool events.
+        // Hosts without session.get keep the documented legacy fallback.
+        if (!hostUsageCapable) {
+          const found = extractUsageFromEvent(p as Record<string, unknown>)
+          recordUsage(sessionID, found.tokens, found.usd)
+          if (found.estimated && !fallbackWarned.has(sessionID)) {
+            fallbackWarned.add(sessionID)
+            console.warn(
+              `nightmare: host session.get unavailable — budget uses tool-output ~estimates for session "${sessionID}" (approx., not exact).`,
+            )
+          }
         }
         // Arm the sticky kill marker so the next before-gate refuses directly.
         const hard = checkHard(cfg.budget.hard, sessionID)
@@ -1170,11 +1954,31 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       }
   }
 
-  return { tools, onEvent }
+  return {
+    tools,
+    onEvent,
+    rpcHandlers,
+    refreshDynamicTools,
+    mirrorHostOf,
+    triggerMirror,
+    syncHostUsage,
+    collectModels,
+    isMirrorChildSession: (sid: string) => mirrorChildSessions.has(sid),
+    isSessionDisabled,
+    orchestratorPersona: () => cfg.orchestratorPersona ?? "",
+    subagentConcurrency: () => cfg.subagentConcurrency,
+    orchestratorAgent: () => (process.env.NIGHTMARE_ORCHESTRATOR_AGENT || "orchestrator").trim().toLowerCase(),
+    beginAutoRun: (sid: string) => beginAutoRun(cfg, sid),
+    takeAutoRunPrompt,
+  }
 }
 
 function asRecord(v: unknown): Record<string, unknown> {
   return (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, unknown>
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v)
 }
 
 function safeJson(v: unknown, cap = 8192): string {
@@ -1194,6 +1998,85 @@ function toToolResult(out: unknown): { content: string } {
   return { content: safeJson(out) }
 }
 
+/** Minimal surface `attachSessionHooks` needs from a built instance (testable). */
+export interface SessionHookTarget {
+  isSessionDisabled(sessionID: string): boolean
+  takeAutoRunPrompt(sessionID: string): string | null
+  orchestratorAgent(): string
+  orchestratorPersona(): string
+  subagentConcurrency(): number
+}
+
+/**
+ * Wire the host session hooks:
+ *  - "prompt": only a fallback (visible suffix) when no "context" hook exists;
+ *  - "context": one-shot run intake + orchestrator persona, both invisible to
+ *    the user's visible message text.
+ * Never throws: a missing/broken host hook must not break prompts.
+ */
+export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget): Promise<void> {
+  let contextHookInstalled = false
+  try {
+    const sessionHook = (ctx as {
+      session?: { hook?: (name: string, cb: (ev: unknown) => void) => Promise<unknown> }
+    }).session?.hook
+    if (typeof sessionHook !== "function") {
+      console.warn("nightmare: host session.hook unavailable — auto-run ledger still created, prompt injection off.")
+      return
+    }
+    await sessionHook.call((ctx as { session: unknown }).session, "prompt", (ev: unknown) => {
+      try {
+        const rec = isRecord(ev) ? ev : null
+        const prompt = rec && isRecord(rec.prompt) ? rec.prompt as Record<string, unknown> : null
+        const sid = rec && typeof rec.sessionID === "string" ? rec.sessionID : ""
+        if (!prompt || !sid || typeof prompt.text !== "string") return
+        if (built.isSessionDisabled(sid)) return
+        // Context hook is the invisible channel; only fall back to mutating the
+        // visible prompt if that channel is unavailable.
+        if (contextHookInstalled) return
+        const injected = built.takeAutoRunPrompt(sid)
+        if (!injected) return
+        prompt.text = `${prompt.text}\n\n${injected}`
+      } catch {
+        /* injection must never break a prompt */
+      }
+    })
+    await sessionHook.call((ctx as { session: unknown }).session, "context", (ev: unknown) => {
+      try {
+        const rec = isRecord(ev) ? ev : null
+        if (!rec) return
+        const sid = typeof rec.sessionID === "string" ? rec.sessionID : ""
+        if (!sid || built.isSessionDisabled(sid)) return
+        const system = Array.isArray(rec.system) ? rec.system as unknown[] : null
+        if (!system) return
+        // Invisible one-shot intake (consumed here, so the user's prompt text
+        // stays exactly what they typed).
+        const intake = built.takeAutoRunPrompt(sid)
+        if (intake) system.push({ type: "text", text: intake })
+        const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : ""
+        if (!agent || agent !== built.orchestratorAgent()) return
+        const concurrency = built.subagentConcurrency()
+        system.push({
+          type: "text",
+          text:
+            `Subagent concurrency limit: at most ${concurrency} subagents may RUN at the same time. ` +
+            `This is a concurrency cap, not a total budget: the total number of subagents over the task is unlimited. ` +
+            `Queue the rest and start each new one when a running slot frees up. ` +
+            `If the host or OMO enforces a lower background/subagent concurrency, obey the lower value (do not double-count).`,
+        })
+        const text = built.orchestratorPersona().trim()
+        if (!text) return
+        system.push({ type: "text", text })
+      } catch {
+        /* persona/intake injection must never break a request */
+      }
+    })
+    contextHookInstalled = true
+  } catch {
+    console.warn("nightmare: session.hook(\"prompt\"|\"context\") registration failed — prompt injection off.")
+  }
+}
+
 export default Plugin.define({
   id: "opencode-nightmare",
   async setup(ctx) {
@@ -1205,12 +2088,92 @@ export default Plugin.define({
           name,
           description: def.description,
           input: def.args,
-          execute: async (input, context) => toToolResult(
-            await def.execute(asRecord(input), { directory: instanceDir, sessionID: context.sessionID }),
-          ),
+          execute: async (input, context) => {
+            const sid = context.sessionID || "default"
+            if (
+              name.startsWith("nightmare_") &&
+              name !== "nightmare_session_control" &&
+              built.isSessionDisabled(sid)
+            ) {
+              throw new Error(
+                `nightmare: plugin is disabled for session "${sid}" — call nightmare_session_control with op="enable" to turn it back on.`,
+              )
+            }
+            return toToolResult(
+              await def.execute(asRecord(input), { directory: instanceDir, sessionID: context.sessionID }),
+            )
+          },
         })
       }
     })
+    // RPC: settings/status/clock/mirror for the TUI lane. Missing host RPC
+    // support degrades to tools-only mode (never throws into setup).
+    let rpcDispose: (() => Promise<void>) | undefined
+    try {
+      const reg = await (ctx as unknown as {
+        rpc?: { register?: (def: unknown, handlers: unknown) => Promise<{ dispose?: () => Promise<void> }> }
+      }).rpc?.register?.(NIGHTMARE_RPC, built.rpcHandlers)
+      if (reg && typeof reg.dispose === "function") rpcDispose = reg.dispose
+    } catch {
+      console.warn("nightmare: host rpc.register unavailable — TUI RPC disabled (tools still work).")
+    }
+    // Server event drain (event-driven, no timers/polling): cumulative usage
+    // for honest status numbers + automatic same-session Mirror on execution
+    // end. Generate-triggered events are ignored via isMirrorRunning so the
+    // worker can never recurse. Failures never touch the main flow.
+    const eventAbort = new AbortController()
+    const eventDrain = (async (): Promise<void> => {
+      try {
+        const subscribe = (ctx as unknown as {
+          event?: { subscribe?: (opts?: unknown) => AsyncIterable<unknown> }
+        }).event?.subscribe
+        if (typeof subscribe !== "function") return
+        const stream = await subscribe.call(
+          (ctx as unknown as { event: unknown }).event,
+          { signal: eventAbort.signal },
+        )
+        for await (const ev of stream) {
+          if (eventAbort.signal.aborted) break
+          const t = isRecord(ev) ? ev.type : undefined
+          const data = isRecord(ev) ? (isRecord(ev.data) ? ev.data : undefined) : undefined
+          if (t === "session.usage.updated" && data && typeof data.sessionID === "string") {
+            // Cumulative host snapshot: record replaces, never adds.
+            recordHostUsage(data.sessionID, typeof data.cost === "number" ? data.cost : 0, data.tokens)
+          } else if (t === "session.created" && data && typeof data.sessionID === "string") {
+            // Auto mode: one run ledger per NEW ROOT session. Child sessions
+            // (subagents) carry parentID and are skipped.
+            if (typeof data.parentID !== "string" || !data.parentID) {
+              built.beginAutoRun(data.sessionID)
+            }
+          } else if (t === "session.execution.succeeded" && data && typeof data.sessionID === "string") {
+            const sid = data.sessionID
+            if (built.isSessionDisabled(sid)) continue
+            // Mirror's own throwaway child session must never trigger a Mirror
+            // (would recurse / double-spend): skip it entirely.
+            if (built.isMirrorChildSession(sid)) continue
+            // Refresh the authoritative snapshot for the finished turn, then
+            // let Mirror run (own generate noise guarded, no recursion).
+            void built.syncHostUsage(sid, true).catch(() => { /* unknown stays unknown */ })
+            void built.collectModels(sid, true).catch(() => { /* keep last good scan */ })
+            if (isMirrorRunning(sid)) continue
+            void built.triggerMirror(sid).catch(() => { /* triggerMirror never rejects; belt-and-suspenders */ })
+          } else if (
+            (t === "session.execution.failed" ||
+              t === "session.execution.interrupted" ||
+              t === "session.compaction.ended" ||
+              t === "session.idle") &&
+            data &&
+            typeof data.sessionID === "string"
+          ) {
+            if (built.isSessionDisabled(data.sessionID)) continue
+            void built.syncHostUsage(data.sessionID, true).catch(() => { /* unknown stays unknown */ })
+          }
+        }
+      } catch {
+        /* event stream unavailable/closed — TUI mirror.trigger RPC still covers Mirror */
+      }
+    })()
+    void eventDrain
     await ctx.tool.hook("execute.before", (event) =>
       built.onEvent({
         event: {
@@ -1230,6 +2193,13 @@ export default Plugin.define({
         },
       })
     })
+    await attachSessionHooks(ctx, built)
+    return async () => {
+      eventAbort.abort()
+      try {
+        await rpcDispose?.()
+      } catch { /* dispose best-effort */ }
+    }
   },
 })
 

@@ -6,6 +6,12 @@
 //     currentPersona, currentPrefs, target} ──模型总结──▶ applyMirrorResult ──▶
 //     setPersona / mergePrefs 回写（走 10k/15k 上限，超限抛错透出，绝不截断）。
 //
+// 自动 Mirror（server-side，见 docs/MIRROR.md §5）：src/index.ts 的事件 drain /
+// mirror.trigger RPC 经 src/settings-rpc.ts runMirrorNow 在同一父 session 内调
+// ctx.session.generate 后台生成 JSON，再以 applyMirrorResult(parentSID) 直接
+// 写回父会话（不建子会话）。本模块的 buildMirrorTask（片段整形）与
+// applyMirrorResult（受控回写）即自动路径复用的两个原语。
+//
 // 约束：无常驻、无定时器、无 IO、无 host 调用；跨模块仅 import type + 画像模块
 // （persona/preferences，无循环）；写仅经 setPersona/mergePrefs（上限内聚一处）。
 
@@ -200,7 +206,9 @@ export function applyMirrorResult(sessionID: string, result: MirrorResultInput):
   }
   const out: MirrorApplyOutcome = { sessionID: sid };
   if (hasPersona) {
-    out.persona = setPersona(persona as string, sid);
+    // Persona is the SHARED profile layer: write the global text (no session
+    // override), so every session sees the same distilled identity.
+    out.persona = setPersona(persona as string);
   }
   if (hasPrefs) {
     out.prefs = mergePrefs(cleaned as Record<string, string>, sid);

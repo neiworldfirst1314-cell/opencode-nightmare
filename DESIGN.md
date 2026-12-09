@@ -2,8 +2,10 @@
 
 ## 1. 目标与约束
 - 本机 4G RAM：**无常驻服务、无后台定时器、零运行时依赖**（仅 Node 内置 + `import type` peer）。
-- 按会话小状态：仅 `Map<sessionID, {tokens,usd}>`，上限 50 会话，LRU 式丢弃最旧。
-- 增量统计：`tool.execute.after` 增量累加；未知用量按 `len/4` 估算 token。
+- 按会话小状态：≤50 会话 LRU（用量快照、todo、run 台账、会话开关、clock）。**进程重启清零**。
+- 用量口径：宿主 `session.get` / `session.usage.updated` 的**累计快照**（五桶，与 quota 同口径）；
+  `tool.execute.after` 无 token 字段，仅旧宿主回退 `len/4` 估算并标注 `est.`；未知 ≠ 0。
+- 按模型用量：`session.context` 的 assistant 消息按 `provider/model` 分组合计（只读、TTL 4s）。
 - 限定扫描范围：文件列举忽略 `node_modules/.git/dist/build/.next/coverage`，`maxFiles/maxDepth/maxBytes` 三重上限；**不做全量扫描缓存**。
 
 ## 2. 结构
@@ -49,6 +51,9 @@ permissions: { mode: "sandbox"|"full" } // 默认 sandbox；full 下普通工具
 autoCommit: boolean             // 默认 false；true 才允许自主提交
 refineAfterAccept?: boolean     // 默认 false；验收通过且预算足时做一次 polish
 profileAutoCollect: boolean      // 默认 true；after 门自动 recordExcerpt（失败静默跳过），env NIGHTMARE_PROFILE_AUTOCOLLECT=0 可关
+autoRun: boolean                 // 默认 true；新 root 会话自动建 run 台账 + 首条消息注入一次接收提示（NIGHTMARE_AUTO_RUN=0 可关）
+orchestratorPersona: string      // 默认 ""；≤4000 字，仅经 session.hook("context") 注入 orchestrator agent 的 system prompt
+mirror: { target?: "persona"|"prefs"|"both", model?: string|null } // model="provider/model"：Mirror 专用模型（嵌套子会话；缺省继承会话模型）
 repo: { maxFiles, maxBytes, maxDepth }
 ```
 解析顺序：显式参数 > `NIGHTMARE_CONFIG` 文件 > `./nightmare.config.json` > `NIGHTMARE_*` 环境变量 > 默认值。
@@ -83,9 +88,31 @@ repo: { maxFiles, maxBytes, maxDepth }
 - `todo_fork/rollback` 接管线 fork：内存快照/恢复 todo+配置，usage 计数只增不减。
 
 ## 8. 终端 slash 命令与侧栏说明
-- 终端无原生侧栏：`nightmare_sidebar` 是返回 JSON 的工具（settings/todo/tokens/compacts，
-  非 omo 右侧栏原生渲染）；桌面 GUI 另有 `gui-experimental` bundle（Solid，本插件不做）。
-- slash 命令走 markdown 文件（server 插件 API 无 slash 注册）：`commands/run_nightmare.md`
-  即 `/run_nightmare` 定义（与 `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt` 同语义）；
+- server 侧栏：`nightmare_sidebar` 是返回 JSON 的工具（settings/todo/tokens/compacts，
+  非 omo 右侧栏原生渲染）；TUI 侧栏：`src/tui.tsx` 经 `slot append "sidebar.content"`
+  做终端原生渲染（独立 `./tui` 部分，server 工具仍是 `.`；宿主经无 exports 的 `src`
+  目录发现 `index.ts` 与 `tui.tsx`）。桌面 GUI 另有 `gui-experimental` bundle（Solid，本插件不做）。
+- slash 命令走 markdown 文件（server 插件 API 无 slash 注册）：
+  `commands/run_nightmare.md` 即 `/run_nightmare`（与 `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt` 同语义）；
+  `commands/nightmare_session.md` 即 `/nightmare_session off|on|status`（本会话开关）。
+  TUI 插件 API 另有 slash 注册（`context.keymap.layer`）：`/nightmare-settings`、
+  `/nightmare-status`、`/nightmare-about`、`/nightmare-off`、`/nightmare-on`；
+  **不注册** `/run_nightmare`（避免遮蔽 Markdown 定义）。
   安装：`bash scripts/install-commands.sh`（默认全局 `~/.config/opencode/commands/`，
   `--project` 则当前目录 `.opencode/commands/`），幂等可重跑。
+
+## 9. TUI 车道（`src/tui.tsx`，终端原生侧栏，不碰 server 逻辑）
+- slot：`context.ui.slot({ append: "sidebar.content" })`；数据全部来自 server RPC
+  （`status.get` / `settings.get` / `settings.set` / `session.set` / `clock.clear`），
+  本地只保留展示缓存（`storage.memory`）；无定时器、无区间轮询。
+- 侧栏分区：STATUS / BUDGET & CONTEXT / MODELS（按模型 token+cost，最多 4 行 + `+N more`）
+  / SESSION SIGNALS / CONTROLS（`plugin on/off` 开关、settings、refresh）。
+- 设置：`/nightmare-settings` 经 server-first 流程写 `settings.set`（permissions.mode、
+  budget、context、mirror target、mirror model、orchestrator persona、refineAfterAccept）；
+  只有服务器 `applied` + 快照确认才报告成功；不改 `opencode.json` 或 `nightmare.config.json`。
+- Mirror：server-side 自动运行（`src/settings-rpc.ts runMirrorNow`）：`session.execution.succeeded`
+  后同会话 `ctx.session.generate`（配置 `mirror.model` 时改用嵌套子会话并在完成后删除；子会话事件被跳过防递归），
+  输入为偏好片段 + 真实用户消息（≤4000 chars，工具输出不做证据）；解析 JSON 后
+  `applyMirrorResult(parentSID)` 写父会话；singleflight + 证据去重 + 硬预算门，失败不写不清缓冲。
+- 类型：`tsc --noEmit` 覆盖 `src/**/*.tsx`（`jsx: react-jsx` + `jsxImportSource: @opentui/solid`）；
+  `@opentui/solid` / `solid-js` 仅 dev+peer（optional，运行时由宿主提供）。

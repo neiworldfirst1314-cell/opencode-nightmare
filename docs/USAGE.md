@@ -1,127 +1,84 @@
-# USAGE — usage / compact counting data layer (`src/usage.ts`)
+# USAGE — 用量来源与预算门（`src/usage.ts` / `src/budget.ts`）
 
-Pure in-memory counters. No timers, no IO, no host calls. Zero runtime deps.
+纯内存数据层：无定时器、无 IO、无网络、零运行时依赖。宿主调用由
+`src/index.ts` 注入（`session.get` hydration、事件流、工具门）。
 
-## State & memory bounds
+## 1. 权威来源（OpenCode v2.0.26）
 
-- Per-session isolation: `usageBySession: Map<sessionID, { tokens, usd }>` and
-  `compactBySession: Map<sessionID, number>`.
-- Cap: each Map holds **≤ 50 sessions**. On insert beyond 50, the oldest key is
-  evicted. Reads refresh recency (delete + re-set = LRU); read-only getters
-  (`getUsageStats`, `getCompactCount`, `getBudgetState`, `getSidebarSnapshot`)
-  refresh LRU only when the key exists and **never create entries**, so sidebar
-  polling cannot pollute the Maps with unknown session IDs.
-- **Process restart zeroes all counts.** There is no persistence. Document this
-  to users wherever budget numbers are displayed.
-
-## Host field alignment & trust boundary
-
-Mirrors `index.ts` `tool.execute.after` accumulation (~344-349):
-
-| Source field | Meaning | Trust |
+| 来源 | 形态 | 处理 |
 |---|---|---|
-| `p.tokens` (number) | exact host token count | trusted as-is |
-| `p.cost` → `p.usd` (number, first numeric wins) | exact host cost | trusted as-is |
-| `p.output` / `p.result` (string) | transcript text for fallback | **estimate only**: `ceil(len/4)` |
+| `ctx.session.get({ sessionID })` → `SessionInfo.tokens` / `SessionInfo.cost` | **累计快照** | 权威值，`recordHostUsage` **替换**（不累加） |
+| `session.usage.updated` 事件 `data.tokens` / `data.cost` | **累计快照**（重复投递） | 同上，替换；重复投递天然幂等 |
+| `tool.execute.after` 事件 | **没有 token 字段**（已核对 `@opencode/plugin/dist/promise/tool.d.ts`） | host 具备 `session.get` 时**完全不用**；仅旧宿主回退 `~est.` |
 
-`extractUsageFromEvent(props)` implements this: numeric `tokens`/`cost`/`usd`
-are used directly (non-numeric, negative, `NaN` → 0); only when `tokens` is not
-a number does it fall back to `estimateTokens(p.output ?? p.result)` and sets
-`estimated=true`. Callers that display numbers should label estimated values as
-approximate. `recordUsage(sessionID, tokens, usd)` only accumulates — it never
-decrements; negatives are clamped to 0.
+token 桶：`input / output / reasoning / cache.read / cache.write`；
+`total = 五桶之和`，与 `@slkiser/opencode-quota` 的 `TokenUsage.total` 同口径。
 
-## Compact counting (success-only)
+## 2. 状态与内存上限
 
-- `incCompact(sessionID): number` — call **only after** the host compact promise
-  resolves. Never call on the `action=ask` / missing-API fallback prompt path
-  and never in a `catch` block. Failed compacts must not count.
-- Compact failure handling is log-only: the `catch` branch does
-  `console.warn((e as Error).message)` and never escalates to a human-confirm
-  interaction (the host exposes no confirm UI; the fallback prompt text that
-  contains "please confirm" is advisory copy only, not a blocking gate).
-- `getCompactCount(sessionID): number` — read-only.
+- `hostUsageBySession: Map<sessionID, { cost, tokens }>`（累计快照）
+- `usageBySession: Map<sessionID, { tokens, usd }>`（旧宿主估算回退）
+- `compactBySession: Map<sessionID, number>`（**仅宿主 compact 成功后** `incCompact`）
+- 每个 Map **≤ 50 会话**，写入超限淘汰最旧；读取刷新 LRU，只读 getter
+  **不创建**未知会话条目（侧栏轮询不会污染 Map）。
+- **进程重启清零**，无持久化。宿主 `session.get` 会在下次 TUI 打开 / before-gate 时补回。
+- 会话级开关（`nightmare_session_control` / TUI `plugin` 行）关闭时，被动 hydration
+  与统一暂停；重新打开后由 `status.get` 或下一次 before-gate 重新读取。
 
-## confirm-semantics fix
+## 3. 未知 ≠ 0
 
-The host exposes **no confirm interaction**. Therefore a configured
-`onExceeded: "confirm"` must not pose as a blocking confirm gate:
+- host 返回**没有** token 对象 → 不落库，`getHostUsage` 仍是 `null`。
+- `getAuthoritativeUsage(sid)` 返回 `{ tokens, usd, source, known }`：
+  - `source: "host"` / `known: true` — 宿主累计；
+  - `source: "estimate"` / `known: true` — 旧宿主工具输出估算（显示 `est.`）；
+  - `source: "none"` / `known: false` — 未知（显示 `—`，**不是** 0）。
+- 侧栏：host 优先 `host <total> tok · $cost · compacts`；缺失 `host —`；估算标 `est.`。
+- `status.get` 的 `cumulative` 在未知时为 `null`。
 
-- `getBudgetState()` normalizes `"confirm"` → `verdict: "warn"` with
-  `needsHumanReview: true` and copy that says explicitly: no host confirm
-  interaction exists, treated as warn, needs human review, **not blocking**.
-- Only `verdict: "stop"` blocks (the caller throws). `"warn"` only logs via
-  `console.warn`. Never write copy that claims a warn/confirm path "blocked"
-  execution.
+## 3.1 按模型用量（仿 quota）
 
-## Sidebar interface (poll, don't push)
+`SessionInfo` 只有会话总计；按模型的数字来自会话历史：每条 `assistant` 消息都带
+`model: { providerID, id }` 与 `tokens`/`cost`。`aggregateModelUsage(messages)`（纯函数）
+按 `providerID/modelID` 分组合计五桶、cost 与消息数，按 total 降序返回。
 
-Minimal read-only surface — poll one small snapshot, never full history:
+- 采集：`status.get` 读 `ctx.session.context({ sessionID })`，TTL 4s + 每次
+  `session.execution.succeeded` 强制刷新；失败保留上次成功结果。
+- 输出：`status.get` 新增 `models[]` / `modelsSource`（`host`|`none`）/ `modelsAt`；
+  TUI 侧栏 `MODELS` 分组逐行显示 `modelID · total tok · $usd`。
+- 未知：`modelsSource === "none"` 时显示 `no model data`，不显示 0。
+- 边界：只统计 `assistant` 消息；`user`/`tool` 消息不计；缺 `model` 或 provider 的消息跳过。
 
-- `getUsageStats(sessionID): UsageStats` → `{ tokens, usd, compacts }`
-- `getCompactCount(sessionID): number`
-- `getBudgetState(budget, sessionID): BudgetState` → `{ verdict, used, limit, unit, text, needsHumanReview }`
-- `getSidebarSnapshot(sessionID, budget?): SidebarUsageSnapshot` — one object
-  per poll: usage + compact count + optional `{ used, limit, unit, verdict }`.
+## 4. 预算门（`src/budget.ts`）
 
-Sidebar polls (e.g. every few seconds); the data layer never pushes.
+`getBudgetState(track, sid)` / `checkSoft` / `checkHard` 统一走 `getAuthoritativeUsage`：
 
-## Wiring snippet (for Orchestrator to merge into `src/index.ts`)
+- **host 已知**：按累计总数判定；`hard` 超限抛错并粘滞 kill（含 commit），`soft` 只 `warn`。
+- **estimate（旧宿主）**：同样判定，但文案标 `est.`，明确非精确值。
+- **unknown（无测量）**：**门保持开放**，文案 `used unknown — no host usage data yet;
+  unmeasured, gate stays open (not a measured 0)`。没有测量证据就不杀任务。
+- 状态里始终带 `source` / `known`，侧栏与报告据此选择措辞，不把未知写成 0。
 
-Do not duplicate counter logic in `index.ts` — import from `./usage.js`:
+## 5. 工具事件的角色变化
 
-```ts
-import {
-  extractUsageFromEvent,
-  recordUsage,
-  incCompact,
-  getBudgetState,
-  maybeCompactText, // if kept local: see note below
-} from "./usage.js"
+- `extractUsageFromEvent` / `recordUsage` / `estimateTokens` 保留为**旧宿主兼容路径**：
+  仅在 `ctx.session.get` 不存在时启用，并在 `execute.after` 只打一次
+  `host session.get unavailable — budget uses tool-output ~estimates` 警告。
+- 有 host 能力时，`execute.after` **不记录任何用量**（工具输出文本不是 token 计数），
+  避免"文本长度 ≈ token"造成的低估/双计。
+- `recordUsage` 只累加、从不减；`incCompact` 只在宿主 compact resolve 成功后调用。
 
-// Gate 1 (tool.execute.before): replace checkBudget with getBudgetState.
-const sessionID = strArg(p.sessionID, "default");
-const state = getBudgetState(cfg.budget, sessionID);
-if (state.verdict === "stop") {
-  throw new Error(state.text);
-}
-if (state.verdict === "warn") {
-  // confirm arrives here as warn with needsHumanReview=true — log, never throw.
-  console.warn(state.text);
-}
+## 6. 回归测试
 
-// Gate 2 (tool.execute.after): replace manual numArg/estimateTokens with:
-const found = extractUsageFromEvent(p as Record<string, unknown>);
-recordUsage(sessionID, found.tokens, found.usd);
-
-// Context force path: count only on success.
-if (v === "force") {
-  try {
-    const note = await maybeCompact(host, cfg, sessionID);
-    // maybeCompact must report whether host compact actually ran;
-    // only then: incCompact(sessionID);
-    console.warn(note);
-  } catch (e) { console.warn((e as Error).message); /* no incCompact on failure */ }
-}
+```bash
+node scripts/usage-regression.test.mjs
 ```
 
-Note: `maybeCompact` currently returns only a string, so the caller cannot tell
-success from fallback-prompt. Recommended minimal change for the owning lane:
-have it return `{ text, compacted: boolean }` (or a boolean out-param), and call
-`incCompact(sessionID)` only when `compacted === true`. Until then, do not call
-`incCompact` from the fallback-prompt branch. `index.ts` stay untouched by this lane; new code should import helpers from
-`usage.ts` going forward to avoid drift.
+19 条 fixture：历史 hydration、live 累计替换、重复投递幂等、缺数据 vs 0、
+budget soft/hard 文案与门、estimate 回退、无 `session.get` 宿主、tool 输出不计入。
+当前结果：`19 passed, 0 failed`。
 
-## Interface signatures (quick ref)
+## 7. 未验证
 
-```ts
-recordUsage(sessionID: string, tokens?: number, usd?: number): UsageTotals
-extractUsageFromEvent(props: Record<string, unknown>): { tokens: number; usd: number; estimated: boolean }
-estimateTokens(text: unknown): number
-incCompact(sessionID: string): number
-getCompactCount(sessionID: string): number
-getUsageStats(sessionID: string): UsageStats // { tokens, usd, compacts }
-getBudgetState(budget: BudgetInput, sessionID: string): BudgetState
-getSidebarSnapshot(sessionID: string, budget?: BudgetInput): SidebarUsageSnapshot
-trackedSessionCount(): number
-```
+真实 OpenCode 宿主内的端到端读数（事件到达顺序、`session.get` 实际返回、TUI 数字刷新）
+尚未实测；以上基于 2.0.26 实包类型、`@slkiser/opencode-quota` 5.0.3 口径与
+`scripts/usage-regression.test.mjs` 的 fixture。

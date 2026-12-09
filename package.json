@@ -5,16 +5,26 @@
   "type": "module",
   "main": "src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/usage-regression.test.mjs && node scripts/run-ledger-regression.test.mjs && node scripts/repo-ops-regression.test.mjs && node scripts/mirror-regression.test.mjs && node scripts/windows-path.test.mjs"
   },
   "peerDependencies": {
-    "@opencode/plugin": "*"
+    "@opencode/plugin": "*",
+    "@opentui/solid": "*",
+    "solid-js": "*"
   },
   "peerDependenciesMeta": {
     "@opencode/plugin": {
+      "optional": true
+    },
+    "@opentui/solid": {
+      "optional": true
+    },
+    "solid-js": {
       "optional": true
     }
   },
@@ -23,7 +33,9 @@
   },
   "license": "MIT",
   "devDependencies": {
-    "@opencode/plugin": "^2.4.6",
-    "@types/node": "^26.6.11"
+    "@opencode/plugin": "2.0.26",
+    "@opentui/solid": "^0.9.13",
+    "@types/node": "^26.6.11",
+    "solid-js": "^1.9.17"
   }
 }
