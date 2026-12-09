@@ -1433,6 +1433,29 @@ async function applyPluginSwitch(
   )
 }
 
+async function openQuotaDialog(runtime: Runtime): Promise<void> {
+  const rpc = runtime.rpc()
+  if (!rpc || !rpc.quotaGet) {
+    toast(runtime, "quota report unavailable — server RPC has no quota.get", "error")
+    return
+  }
+  try {
+    const raw = await rpc.quotaGet({})
+    const report =
+      isRecord(raw) && typeof raw.report === "string"
+        ? raw.report
+        : isRecord(raw) && raw.ok === false
+          ? rpcFailure(raw)
+          : "no readable quota report returned by the server"
+    await runtime.context.ui.dialog.alert({
+      title: "Nightmare · quota / balance (read-only)",
+      message: report,
+    })
+  } catch (err) {
+    toast(runtime, `quota report failed: ${clip(errorText(err), 100)}`, "error")
+  }
+}
+
 async function editSetting(
   runtime: Runtime,
   key: SettingKey,
@@ -2577,7 +2600,6 @@ export default Plugin.define({
             "Edit the persisted global defaults. New sessions inherit them; the current session follows them unless it has its own session override.",
           group: "nightmare",
           palette: true,
-          slash: { name: "nightmare_settings_global", aliases: ["nightmare-settings-global"] },
           run: async () => {
             try {
               await openSettingsDialog(runtime, undefined, "global")
@@ -2593,28 +2615,8 @@ export default Plugin.define({
             "Show provider balance/quota from the @slkiser/opencode-quota on-disk cache. No network, no writes; true cache age is shown.",
           group: "nightmare",
           palette: true,
-          slash: { name: "nightmare_quota" },
           run: async () => {
-            const rpc = runtime.rpc()
-            if (!rpc || !rpc.quotaGet) {
-              toast(runtime, "quota report unavailable — server RPC has no quota.get", "error")
-              return
-            }
-            try {
-              const raw = await rpc.quotaGet({})
-              const report =
-                isRecord(raw) && typeof raw.report === "string"
-                  ? raw.report
-                  : isRecord(raw) && raw.ok === false
-                    ? rpcFailure(raw)
-                    : "no readable quota report returned by the server"
-              await runtime.context.ui.dialog.alert({
-                title: "Nightmare · quota / balance (read-only)",
-                message: report,
-              })
-            } catch (err) {
-              toast(runtime, `quota report failed: ${clip(errorText(err), 100)}`, "error")
-            }
+            await openQuotaDialog(runtime)
           },
         },
         {
@@ -2683,7 +2685,6 @@ export default Plugin.define({
             "Stop all nightmare behaviour for the current session: budget/context gates, Mirror, auto-run, and other nightmare_* tools. The destructive-command denylist stays enforced. Re-enable with /nightmare-on.",
           group: "nightmare",
           palette: true,
-          slash: { name: "nightmare_stop", aliases: ["nightmare-stop"] },
           run: async () => {
             const sid = runtime.currentSessionID()
             if (!sid) {
@@ -2731,6 +2732,52 @@ export default Plugin.define({
               })
             } catch {
               /* dialog unavailable */
+            }
+          },
+        },
+      ],
+    }))
+
+    // Typed-command interception. The "/" menu is fed by SERVER commands
+    // registered in index.ts (ctx.command), because this OpenCode version
+    // lists those in the prompt. Selecting one leaves the text in the editor;
+    // this layer catches Enter before submission and opens the native
+    // dialog/switch instead, so the command never becomes a chat message.
+    // No mode: off while the "/" menu or a dialog is open (same as quota).
+    const typedCommands = new Set([
+      "/nightmare_settings_global",
+      "/nightmare-settings-global",
+      "/nightmare-settings",
+      "/nightmare_settings",
+      "/nightmare_stop",
+      "/nightmare-stop",
+      "/nightmare_quota",
+      "/nightmare-quota",
+    ])
+    context.keymap.layer(() => ({
+      priority: 1,
+      commands: [
+        {
+          bind: "return",
+          run: () => {
+            const editor = context.renderer.currentFocusedEditor
+            if (!editor) return false
+            const typed = editor.plainText.trim()
+            if (!typedCommands.has(typed)) return false
+            editor.clear()
+            if (
+              typed === "/nightmare_settings_global" ||
+              typed === "/nightmare-settings-global"
+            ) {
+              void openSettingsDialog(runtime, undefined, "global")
+            } else if (typed === "/nightmare-settings" || typed === "/nightmare_settings") {
+              void openSettingsDialog(runtime, undefined, "session")
+            } else if (typed === "/nightmare_stop" || typed === "/nightmare-stop") {
+              const sid = runtime.currentSessionID()
+              if (!sid) toast(runtime, "no active session — open a session first", "info")
+              else void applyPluginSwitch(runtime, sid, true)
+            } else {
+              void openQuotaDialog(runtime)
             }
           },
         },

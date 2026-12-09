@@ -2297,6 +2297,73 @@ export default Plugin.define({
         })
       }
     })
+    // Slash commands registered on the SERVER: Web/Desktop/TUI list these in
+    // their "/" menu. The TUI additionally intercepts Enter for these exact
+    // names and opens the native dialog (see tui.tsx); other clients get a
+    // short posted note instead of silently doing nothing.
+    const postCommandNote = async (sessionID: string, text: string): Promise<void> => {
+      try {
+        const session = (ctx as unknown as {
+          session?: { prompt?: (input: unknown) => Promise<unknown> }
+        }).session
+        if (!session || typeof session.prompt !== "function") return
+        await session.prompt.call(session, {
+          sessionID,
+          text,
+          delivery: "steer",
+          resume: false,
+        })
+      } catch {
+        /* a command note must never fail the command */
+      }
+    }
+    const quotaCmd = createQuotaTool()
+    try {
+      const command = (ctx as unknown as {
+        command?: {
+          transform?: (cb: (editor: { add: (def: unknown) => void }) => void) => Promise<unknown>
+        }
+      }).command
+      if (command && typeof command.transform === "function") {
+        await command.transform((editor) => {
+          editor.add({
+            name: "nightmare_settings_global",
+            description:
+              "Nightmare: edit persisted GLOBAL defaults (new sessions inherit). Opens the TUI dialog; other clients get a short note.",
+            execute: async (invocation: { sessionID: string }) => {
+              await postCommandNote(
+                invocation.sessionID,
+                "Nightmare 全局设置请在 TUI 中使用 /nightmare_settings_global 打开（命令面板 → Nightmare: GLOBAL settings）。",
+              )
+            },
+          })
+          editor.add({
+            name: "nightmare_stop",
+            description: "Nightmare: stop budget/context gates, Mirror and other nightmare tools for this session.",
+            execute: async (invocation: { sessionID: string }) => {
+              await built.rpcHandlers["session.set"]({
+                sessionID: invocation.sessionID,
+                disabled: true,
+              })
+              await postCommandNote(
+                invocation.sessionID,
+                "Nightmare 已为本会话停用；/nightmare-on 可恢复。",
+              )
+            },
+          })
+          editor.add({
+            name: "nightmare_quota",
+            description: "Nightmare: read-only provider balance/quota from the opencode-quota cache.",
+            execute: async (invocation: { sessionID: string }) => {
+              const report = await quotaCmd.execute({})
+              await postCommandNote(invocation.sessionID, report)
+            },
+          })
+        })
+      }
+    } catch {
+      console.warn("nightmare: host command.transform unavailable — server slash commands disabled.")
+    }
     // RPC: settings/status/clock/mirror for the TUI lane. Missing host RPC
     // support degrades to tools-only mode (never throws into setup).
     let rpcDispose: (() => Promise<void>) | undefined
