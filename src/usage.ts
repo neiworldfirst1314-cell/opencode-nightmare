@@ -110,6 +110,14 @@ const MAX_SESSIONS = 50
 const usageBySession = new Map<string, UsageTotals>()
 const compactBySession = new Map<string, number>()
 const hostUsageBySession = new Map<string, HostUsageSnapshot>()
+/**
+ * Per-session consumption baseline (tokens/usd) set by /budget-refresh.
+ * The gate reads host cumulative totals, so clearing an in-memory counter is
+ * not enough: the baseline is subtracted from the live snapshot. Persisted by
+ * index.ts so a reconnect cannot resurrect the old consumption. Separate map
+ * and LRU from the raw snapshots on purpose (a baseline must not evict usage).
+ */
+const baselineBySession = new Map<string, UsageTotals>
 
 function touch<K, V>(m: Map<K, V>, key: K): V | undefined {
   const v = m.get(key)
@@ -289,11 +297,10 @@ export function getHostUsage(sessionID: string): HostUsageSnapshot | null {
 }
 
 /**
- * Single read used by the budget gate and the sidebar:
- * host snapshot first (authoritative), then legacy recorded counters, else
- * unknown. Host values are NEVER added to the estimate counters.
+ * Raw authoritative read (no /budget-refresh baseline applied). Used by the
+ * reset itself so the baseline captures the true host total at that moment.
  */
-export function getAuthoritativeUsage(sessionID: string): AuthoritativeUsage {
+function rawAuthoritativeUsage(sessionID: string): AuthoritativeUsage {
   const id = normalizeSessionID(sessionID)
   const host = getHostUsage(id)
   if (host) {
@@ -309,6 +316,60 @@ export function getAuthoritativeUsage(sessionID: string): AuthoritativeUsage {
     return { tokens: est.tokens, usd: est.usd, source: "estimate", known: true }
   }
   return { tokens: 0, usd: 0, source: "none", known: false }
+}
+
+/**
+ * Single read used by the budget gate and the sidebar:
+ * host snapshot first (authoritative), then legacy recorded counters, else
+ * unknown. Host values are NEVER added to the estimate counters.
+ * A /budget-refresh baseline is subtracted (clamped at 0), so consumption
+ * restarts from zero without changing soft/hard limits.
+ */
+export function getAuthoritativeUsage(sessionID: string): AuthoritativeUsage {
+  const id = normalizeSessionID(sessionID)
+  const raw = rawAuthoritativeUsage(id)
+  const baseline = baselineBySession.get(id)
+  if (!baseline || raw.source === "none") return raw
+  return {
+    tokens: Math.max(0, raw.tokens - baseline.tokens),
+    usd: Math.max(0, raw.usd - baseline.usd),
+    source: raw.source,
+    known: raw.known,
+  }
+}
+
+/** Current /budget-refresh baseline, or null when this session was never reset. */
+export function getUsageBaseline(sessionID: string): UsageTotals | null {
+  const v = baselineBySession.get(normalizeSessionID(sessionID))
+  return v ? { ...v } : null
+}
+
+/** Restore a persisted baseline (index.ts startup). Returns the stored value. */
+export function setUsageBaseline(
+  sessionID: string,
+  tokens: number,
+  usd: number,
+): UsageTotals {
+  const id = normalizeSessionID(sessionID)
+  const baseline = { tokens: cleanAmount(Number(tokens)), usd: cleanAmount(Number(usd)) }
+  insertCapped(baselineBySession, id, baseline)
+  return { ...baseline }
+}
+
+/**
+ * /budget-refresh data step: capture the current raw usage as the new baseline.
+ * The caller must also clear the sticky hard-kill marker (budget.ts) and
+ * persist the returned baseline (session-state.ts) — this layer is memory-only.
+ */
+export function resetUsage(sessionID: string): {
+  baseline: UsageTotals
+  before: AuthoritativeUsage
+} {
+  const id = normalizeSessionID(sessionID)
+  const before = rawAuthoritativeUsage(id)
+  const baseline = { tokens: before.tokens, usd: before.usd }
+  insertCapped(baselineBySession, id, baseline)
+  return { baseline: { ...baseline }, before }
 }
 
 export interface ExtractedUsage {

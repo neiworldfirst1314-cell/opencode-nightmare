@@ -123,6 +123,11 @@ export const NIGHTMARE_RPC = {
     "session.set": { input: sessionToggleSchema, output: anyObjectSchema },
     "clock.set": { input: clockSetSchema, output: anyObjectSchema },
     "clock.clear": { input: sessionOnlySchema, output: anyObjectSchema },
+    "tools.list": {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: anyObjectSchema,
+    },
+    "budget.reset": { input: sessionOnlySchema, output: anyObjectSchema },
     "quota.get": {
       input: {
         type: "object",

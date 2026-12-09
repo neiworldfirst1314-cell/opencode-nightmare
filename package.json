@@ -9,8 +9,9 @@
     "./tui": "./src/tui.tsx"
   },
   "scripts": {
+    "setup": "node scripts/install.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/usage-regression.test.mjs && node scripts/run-ledger-regression.test.mjs && node scripts/repo-ops-regression.test.mjs && node scripts/mirror-regression.test.mjs && node scripts/windows-path.test.mjs"
+    "test": "node scripts/usage-regression.test.mjs && node scripts/run-ledger-regression.test.mjs && node scripts/repo-ops-regression.test.mjs && node scripts/mirror-regression.test.mjs && node scripts/windows-path.test.mjs && node scripts/quota-regression.test.mjs && node scripts/session-state-regression.test.mjs && node scripts/install-regression.test.mjs"
   },
   "peerDependencies": {
     "@opencode/plugin": "*",

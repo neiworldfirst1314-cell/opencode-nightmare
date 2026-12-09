@@ -116,6 +116,8 @@ interface RpcApi {
   settingsSet: ((patch: Record<string, unknown>) => Promise<unknown>) | null
   sessionSet: ((sessionID: string, disabled: boolean) => Promise<unknown>) | null
   clockClear: ((sessionID: string) => Promise<unknown>) | null
+  toolsGet: (() => Promise<unknown>) | null
+  budgetReset: ((sessionID: string) => Promise<unknown>) | null
   quotaGet: ((input?: { provider?: string; json?: boolean }) => Promise<unknown>) | null
 }
 
@@ -198,6 +200,21 @@ const NIGHTMARE_RPC = {
       },
       output: { type: "object" },
     },
+    // Registered tool names for the blocked-tools checklist.
+    "tools.list": {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: { type: "object" },
+    },
+    // Clears this session's usage counter/baseline + sticky hard-kill marker.
+    "budget.reset": {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" } },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
     "quota.get": {
       input: {
         type: "object",
@@ -224,6 +241,8 @@ function rpcOf(context: Plugin.Context): RpcApi | null {
     const settingsSet = rpc["settings.set"]
     const sessionSet = rpc["session.set"]
     const clockClear = rpc["clock.clear"]
+    const toolsList = rpc["tools.list"]
+    const budgetReset = rpc["budget.reset"]
     const quotaGet = rpc["quota.get"]
     return {
       statusGet: (sessionID: string) =>
@@ -246,6 +265,15 @@ function rpcOf(context: Plugin.Context): RpcApi | null {
         typeof clockClear === "function"
           ? (sessionID: string) =>
               (clockClear as (input: unknown) => Promise<unknown>)({ sessionID })
+          : null,
+      toolsGet:
+        typeof toolsList === "function"
+          ? () => (toolsList as (input: unknown) => Promise<unknown>)({})
+          : null,
+      budgetReset:
+        typeof budgetReset === "function"
+          ? (sessionID: string) =>
+              (budgetReset as (input: unknown) => Promise<unknown>)({ sessionID })
           : null,
       quotaGet:
         typeof quotaGet === "function"
@@ -934,6 +962,23 @@ function freshestHost(
   return a
 }
 
+/**
+ * A `status.get` that started before a server-confirmed `session.set` can
+ * still answer with the pre-switch `disabled` value. Keep the confirmed value
+ * for such stale replies; reads started after the confirmation accept the
+ * server's value as-is (so another client's change still shows up).
+ */
+function confirmedSwitchAt(
+  confirmed: Map<string, { disabled: boolean; at: number }>,
+  sessionID: string,
+  startedAt: number,
+  snapshot: StatusSnapshot,
+): StatusSnapshot {
+  const last = confirmed.get(sessionID)
+  if (!last || last.at <= startedAt || last.disabled === snapshot.disabled) return snapshot
+  return { ...snapshot, disabled: last.disabled }
+}
+
 interface Runtime {
   context: Plugin.Context
   cache: TuiCache
@@ -958,6 +1003,11 @@ function createRuntime(
 ): Runtime {
   const statusInflight = new Map<string, Promise<StatusSnapshot | null>>()
   const settingsInflight = new Map<string, Promise<SettingsSnapshot | null>>()
+  // Last server-confirmed per-session plugin switch. A `status.get` that was
+  // already in flight when `session.set` confirmed can still answer with the
+  // pre-switch value; the confirmed value wins for such stale replies so the
+  // sidebar cannot bounce back to "on" (or "off") on its own.
+  const confirmedSwitches = new Map<string, { disabled: boolean; at: number }>()
   let disposed = false
 
   const writeSession = (sessionID: string, value: SessionCache): void => {
@@ -1013,6 +1063,8 @@ function createRuntime(
       })
     }
     const run = (async (): Promise<StatusSnapshot | null> => {
+      // Anything confirmed after this read started is newer than its answer.
+      const startedAt = Date.now()
       // Host usage first: the sidebar must show host tokens for existing
       // history even when the settings/budget RPC is down. Unknown stays null.
       const host = await readHostUsage(context, sid)
@@ -1052,9 +1104,10 @@ function createRuntime(
           })
           return null
         }
+        const snapshot = confirmedSwitchAt(confirmedSwitches, sid, startedAt, reply.snapshot)
         writeSession(sid, {
           phase: "ready",
-          snapshot: reply.snapshot,
+          snapshot,
           error: "",
           // Prefer whichever source is further along (both are cumulative);
           // our own host read covers the RPC-unavailable case.
@@ -1062,7 +1115,7 @@ function createRuntime(
           at: Date.now(),
           fetchedAt: Date.now(),
         })
-        return reply.snapshot
+        return snapshot
       } catch (err) {
         writeSession(sid, {
           phase: "error",
@@ -1174,6 +1227,10 @@ function createRuntime(
     },
     storeSessionDisabled: (sessionID: string, disabled: boolean) => {
       const sid = String(sessionID ?? "")
+      if (!sid) return
+      // Record the confirmed switch first: an older in-flight status.get must
+      // not overwrite it with the pre-switch value.
+      confirmedSwitches.set(sid, { disabled, at: Date.now() })
       const current = cache.sessions[sid]
       if (!current?.snapshot) return
       // Only the switch was confirmed by the server; keep at/fetchedAt so the
@@ -1196,6 +1253,7 @@ function createRuntime(
       disposed = true
       statusInflight.clear()
       settingsInflight.clear()
+      confirmedSwitches.clear()
     },
   }
 }
@@ -1433,6 +1491,38 @@ async function applyPluginSwitch(
   )
 }
 
+/**
+ * `/budget-refresh`: ask the server to clear this session's consumption
+ * counter/baseline and the sticky hard-kill marker. Configured soft/hard limits
+ * are untouched. `budget.reset` is not gated by the budget hook, so it also
+ * works while the session is hard-killed.
+ */
+async function refreshBudgetUsage(runtime: Runtime): Promise<void> {
+  const sid = runtime.currentSessionID()
+  if (!sid) {
+    toast(runtime, "no active session — open a session first", "info")
+    return
+  }
+  const rpc = runtime.rpc()
+  if (!rpc || !rpc.budgetReset) {
+    toast(runtime, "not reset — budget RPC unavailable; nothing was changed", "error")
+    return
+  }
+  try {
+    const raw = await rpc.budgetReset(sid)
+    if (!isRecord(raw) || raw.ok !== true) {
+      const err = isRecord(raw) ? rpcFailure(raw) : "budget.reset returned a non-object reply"
+      toast(runtime, `not reset — ${err}`, "error")
+      return
+    }
+    toast(runtime, "预算消耗已清空（soft/hard 设定值不变）", "success")
+    void runtime.status(sid, true)
+    void runtime.settings(true, sid)
+  } catch (err) {
+    toast(runtime, `not reset — ${clip(errorText(err), 100)}`, "error")
+  }
+}
+
 async function openQuotaDialog(runtime: Runtime): Promise<void> {
   const rpc = runtime.rpc()
   if (!rpc || !rpc.quotaGet) {
@@ -1585,17 +1675,83 @@ async function editSetting(
   }
 
   if (key === "disabledTools") {
-    const raw = await dialog.prompt({
-      title: "blocked tools — comma-separated tool names (empty = allow all; default question)",
-      value: cfg.disabledTools.join(", "),
-    })
-    if (raw === undefined) return
-    const list = String(raw)
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean)
-    await applySetting(runtime, { disabledTools: list }, "disabledTools", sessionID, scope)
-    return
+    // Prefer the server's registered-tool list so the user can toggle names
+    // instead of retyping a comma-separated list. Any failure (old server,
+    // missing RPC, empty list) falls back to manual entry unchanged.
+    let names: string[] = []
+    try {
+      const raw = await runtime.rpc()?.toolsGet?.()
+      if (isRecord(raw) && Array.isArray(raw.tools)) {
+        const seen = new Set<string>()
+        for (const item of raw.tools) {
+          if (typeof item !== "string") continue
+          const name = item.trim()
+          if (name) seen.add(name)
+        }
+        names = [...seen].sort((a, b) => a.localeCompare(b))
+      }
+    } catch {
+      names = []
+    }
+    if (names.length === 0) {
+      const raw = await dialog.prompt({
+        title: "blocked tools — comma-separated tool names (empty = allow all; default question)",
+        value: cfg.disabledTools.join(", "),
+      })
+      if (raw === undefined) return
+      const list = String(raw)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+      await applySetting(runtime, { disabledTools: list }, "disabledTools", sessionID, scope)
+      return
+    }
+    const selected = new Set(cfg.disabledTools)
+    for (;;) {
+      const choice = await dialog.select<string>({
+        title: `Blocked tools — select to toggle (${selected.size} blocked)`,
+        options: [
+          ...names.map((name) => ({
+            title: `${selected.has(name) ? "✓" : "○"} ${name}`,
+            value: `toggle:${name}`,
+            description: selected.has(name)
+              ? "blocked — the server refuses this tool before execution"
+              : "allowed — not in the blocked list",
+          })),
+          {
+            title: `Done — apply ${selected.size} blocked`,
+            value: "done",
+            description: "Apply this blocked-tools list to the server.",
+          },
+          {
+            title: "Clear all — allow every tool",
+            value: "clear",
+            description: "Unblock every tool, then keep editing or choose Done.",
+          },
+          {
+            title: "Cancel",
+            value: "cancel",
+            description: "Leave blocked tools unchanged.",
+          },
+        ],
+      })
+      if (choice === undefined || choice === "cancel") return
+      if (choice === "clear") {
+        selected.clear()
+        continue
+      }
+      if (choice === "done") {
+        await applySetting(runtime, { disabledTools: [...selected] }, "disabledTools", sessionID, scope)
+        return
+      }
+      if (choice.startsWith("toggle:")) {
+        const name = choice.slice("toggle:".length)
+        if (selected.has(name)) selected.delete(name)
+        else selected.add(name)
+        continue
+      }
+      return
+    }
   }
 
   if (key === "budgetSoft" || key === "budgetHard") {
@@ -1780,7 +1936,7 @@ async function openSettingsDialog(
           title: `Blocked tools · ${current.disabledTools.length ? current.disabledTools.join(", ") : "none"}`,
           value: "disabledTools",
           description:
-            "Tools refused before execution. Default question (it waits for human input and breaks unattended runs). Empty = allow all.",
+            "Selectable checklist of server tools: toggle each name, clear all, then apply. Tools refused before execution. Default question (waits for human input, breaks unattended runs). Empty = allow all.",
         },
         {
           title: `Refine after accept · ${current.refineAfterAccept ? "on" : "off"}`,
@@ -2662,6 +2818,19 @@ export default Plugin.define({
           },
         },
         {
+          id: "nightmare.budget.refresh",
+          title: "Nightmare: refresh budget usage (/budget-refresh)",
+          description:
+            "Clear this session's budget consumption counter/baseline and the sticky hard-kill marker via RPC. Configured soft/hard limits are unchanged; works even when the session is hard-killed.",
+          group: "nightmare",
+          palette: true,
+          // No slash: the server command provides the "/" entry; this palette
+          // action runs the same handler.
+          run: async () => {
+            await refreshBudgetUsage(runtime)
+          },
+        },
+        {
           id: "nightmare.plugin.off",
           title: "Nightmare: turn plugin off for this session",
           description:
@@ -2753,6 +2922,7 @@ export default Plugin.define({
       "/nightmare-stop",
       "/nightmare_quota",
       "/nightmare-quota",
+      "/budget-refresh",
     ])
     context.keymap.layer(() => ({
       priority: 1,
@@ -2776,6 +2946,8 @@ export default Plugin.define({
               const sid = runtime.currentSessionID()
               if (!sid) toast(runtime, "no active session — open a session first", "info")
               else void applyPluginSwitch(runtime, sid, true)
+            } else if (typed === "/budget-refresh") {
+              void refreshBudgetUsage(runtime)
             } else {
               void openQuotaDialog(runtime)
             }

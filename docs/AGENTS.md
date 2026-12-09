@@ -144,8 +144,8 @@ tools.nightmare_testflight = createTestflightTool(
 
 ## 8. 安装/注册
 
-`bash scripts/install-commands.sh`（默认全局；`--project` 写当前目录 `.opencode/`）除 `commands/*.md` 外，还软链 `agents/assesser.md`、`agents/testflight.md` 到宿主 agent 目录；官方文档为复数 `agents/`（全局 `~/.config/opencode/agents/`、项目 `.opencode/agents/`）。
-跨平台入口（Windows 无需 bash）：`node scripts/install.mjs`（`--global` 默认 / `--project` / `--dry-run` / `--help`，零依赖，Node >= 18），或 PowerShell 薄包装 `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`。全局目录取 `${XDG_CONFIG_HOME:-~/.config}/opencode`（Windows 即 `%USERPROFILE%\.config\opencode`），项目目录为 `<cwd>/.opencode`；符号链接优先，Windows 无权限（EPERM/EACCES）时复制并打印 `copied (no symlink privilege)`；重跑幂等。Windows 路径核对与未验证项见 `docs/WINDOWS.md`。
+跨平台入口（Windows 无需 bash）：`node scripts/install.mjs`（`--global` 默认 / `--project` / `--no-register` / `--dry-run` / `--force` / `--help`，零依赖，Node >= 18），或 PowerShell 薄包装 `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`。
+安装器会把 `commands/*.md` 与 `agents/assesser.md`、`agents/testflight.md` 链接到宿主目录（全局 `${XDG_CONFIG_HOME:-~/.config}/opencode`，项目 `<cwd>/.opencode`；Windows 无符号链接权限时复制并打印 `copied (no symlink privilege)`；重跑幂等），并默认把本仓 `src/` 以 `file://` 注册进 `opencode.json` 的 `plugins` 数组：先备份 `opencode.json.bak.<timestamp>`，保留已有插件与注释，重复运行不重复添加。`--no-register` 只装文件；`--project` 写项目根 `opencode.json`。`bash scripts/install-commands.sh` 是仅链接文件的旧入口，不注册插件。Windows 路径核对与未验证项见 `docs/WINDOWS.md`。
 该步骤只注册 subagent 角色，不改变管线并发：`src/agents/pipeline.ts` 已由 `clampAgents` 钳制 `maxAgents <= MAX_AGENTS=5`。
 用户可设的是**同时运行**上限 `subagentConcurrency`（1..5，默认 5，settings/TUI 可改），不是总量：槽位释放后可继续开，任务内总子代理数不封顶。
 

@@ -259,6 +259,44 @@ async function main() {
     assert.match(st.text, /host usd used=0\.4/)
   })
 
+  // ---------------------------------------------------------------- /budget-refresh
+  await test("budget refresh baseline restarts consumption and clears the kill marker", () => {
+    assert.equal(budget.isKilled("ses_hist"), true)
+    const reset = usage.resetUsage("ses_hist")
+    assert.equal(reset.baseline.tokens, 4950)
+    budget.clearKilled("ses_hist")
+    assert.equal(budget.isKilled("ses_hist"), false)
+
+    const after = budget.checkHard({ limit: 4000, unit: "tokens" }, "ses_hist")
+    assert.equal(after.exceeded, false)
+    assert.equal(after.killed, false)
+    assert.equal(after.used, 0)
+    // Host is still the source; the baseline is subtracted, not faked.
+    assert.equal(after.source, "host")
+  })
+
+  await test("budget refresh keeps configured limits and counts only the post-reset delta", () => {
+    usage.recordHostUsage("ses_reset_delta", 0.4, BUCKETS(800, 200, 0, 0, 0))
+    usage.resetUsage("ses_reset_delta")
+    const before = budget.checkHard({ limit: 150, unit: "tokens" }, "ses_reset_delta")
+    assert.equal(before.exceeded, false)
+    assert.equal(before.limit, 150)
+
+    usage.recordHostUsage("ses_reset_delta", 0.5, BUCKETS(1000, 300, 0, 0, 0))
+    const mid = budget.checkHard({ limit: 150, unit: "tokens" }, "ses_reset_delta")
+    assert.equal(mid.used, 300) // (1000+300) - 1000 baseline
+    assert.equal(mid.exceeded, true)
+    assert.equal(mid.text.includes("hard budget exceeded"), true)
+  })
+
+  await test("budget refresh baseline applies to usd as well", () => {
+    usage.recordHostUsage("ses_reset_usd", 1.2, BUCKETS(10, 0, 0, 0, 0))
+    usage.resetUsage("ses_reset_usd")
+    const after = budget.checkHard({ limit: 0.5, unit: "usd" }, "ses_reset_usd")
+    assert.equal(after.used, 0)
+    assert.equal(after.exceeded, false)
+  })
+
   // ---------------------------------------------------------------- status snapshot (TUI input)
 
   await test("status snapshot exposes host total/buckets + budget source for the sidebar", () => {
@@ -310,6 +348,11 @@ async function main() {
   // ---------------------------------------------------------------- index wiring (mock host)
 
   const configPath = path.join(os.tmpdir(), "opencode", `nightmare-usage-test-${process.pid}.json`)
+  const sessionStatePath = path.join(
+    os.tmpdir(),
+    "opencode",
+    `nightmare-usage-sessions-${process.pid}.json`,
+  )
   fs.writeFileSync(
     configPath,
     JSON.stringify({
@@ -320,6 +363,7 @@ async function main() {
     }),
   )
   process.env.NIGHTMARE_CONFIG = configPath
+  process.env.NIGHTMARE_SESSION_STATE = sessionStatePath
 
   const info = {
     ses_live: { cost: 0.5, tokens: BUCKETS(100, 50, 0, 0, 0) },
@@ -583,6 +627,35 @@ async function main() {
     assert.equal(fs.readFileSync(configPath, "utf8"), fileBefore)
   })
 
+  await test("session settings and the off switch survive a rebuild (state file)", async () => {
+    const before = await built.rpcHandlers["settings.get"]({
+      sessionID: "ses_a",
+      scope: "session",
+    })
+    assert.equal(before.snapshot.budget.hard.limit, 9999)
+
+    const off = await built.rpcHandlers["session.set"]({
+      sessionID: "ses_off",
+      disabled: true,
+    })
+    assert.equal(off.disabled, true)
+
+    const rebuilt = await index.buildNightmare(makeHost(true), INSTANCE)
+    const after = await rebuilt.rpcHandlers["settings.get"]({
+      sessionID: "ses_a",
+      scope: "session",
+    })
+    assert.equal(after.snapshot.budget.hard.limit, 9999)
+    assert.deepEqual(after.snapshot.disabledTools, [])
+    assert.equal(index.isSessionDisabled("ses_off"), true)
+    // New sessions still inherit the global defaults.
+    const fresh = await rebuilt.rpcHandlers["settings.get"]({
+      sessionID: "ses_fresh",
+      scope: "session",
+    })
+    assert.equal(fresh.snapshot.budget.hard.limit, 4321)
+  })
+
   await test("disabledTools: question is blocked by default and the list is user-editable", () => {
     assert.deepEqual(index.DEFAULT_CONFIG.disabledTools, ["question"])
     const ctx = { warnAt: 0.7, forceAt: 0.9, action: "ask" }
@@ -681,8 +754,10 @@ async function main() {
 
   } finally {
     delete process.env.NIGHTMARE_CONFIG
+    delete process.env.NIGHTMARE_SESSION_STATE
     try {
       fs.rmSync(configPath, { force: true })
+      fs.rmSync(sessionStatePath, { force: true })
     } catch {
       /* best-effort cleanup */
     }

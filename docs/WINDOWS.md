@@ -21,13 +21,17 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 --dry-run
 node scripts\install.mjs --global
 ```
 
-可用参数：`--global`（默认）、`--project`、`--dry-run`、`--force`、`--help`；未知参数退出码非 0。
+可用参数：`--global`（默认）、`--project`、`--no-register`、`--dry-run`、`--force`、`--help`；未知参数退出码非 0。
 安装范围固定为 `commands\*.md` 与 `agents\assesser.md`、`agents\testflight.md`；
+并默认把本仓 `src` 以 `file://` 注册进 `opencode.json` 的 `plugins` 数组
+（全局 `%USERPROFILE%\.config\opencode\opencode.json`；项目级 `<cwd>\opencode.json`）。
+写入前备份为 `opencode.json.bak.<timestamp>`，保留已有插件与注释，重复运行不重复添加；
+`--no-register` 可只装文件。
 源目录/文件缺失会明确报错并退出。重复运行幂等：只替换本安装器自己的软链或内容相同的副本；
 用户/其他插件（如 OMO）拥有的同名文件默认跳过并提示，需加 `--force` 才覆盖。
 （无符号链接权限时自动改为复制。）
 
-Git Bash / WSL / macOS / Linux 仍可使用原 `bash scripts/install-commands.sh`。
+Git Bash / WSL / macOS / Linux 仍可使用原 `bash scripts/install-commands.sh`（仅链接文件，不注册插件）。
 
 ## 2. Windows 路径（按官方文档核对，2026-12）
 

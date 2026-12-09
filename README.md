@@ -4,14 +4,46 @@
 
 ## 安装
 
+要求：OpenCode v2.x + Node.js >= 18。插件是源码目录，**不需要 `npm install`、不需要 build**；OpenCode 直接加载 `src/index.ts` 与 `src/tui.tsx`。
+
 ```bash
-# 1. 插件本体（本仓库），无需 npm install（零依赖）
-# 2. 在项目 opencode.json 的 plugins 数组中注册（opencode v2.0.26 现行键为
-#    "plugins"；旧键 "plugin" 已 deprecated 但仍可用）：
+git clone <repo-url> opencode-nightmare
+cd opencode-nightmare
+node scripts/install.mjs
+```
+
+`install.mjs` 会一次做完：
+
+- 把 `commands/*.md`、`agents/{assesser,testflight}.md` 链接到 `~/.config/opencode/{commands,agents}`
+  （Windows 无符号链接权限时自动复制，并打印 `copied (no symlink privilege)`）。
+- 备份并修改 `~/.config/opencode/opencode.json`，在 `plugins` 数组加入
+  `file:///绝对路径/opencode-nightmare/src`。保留已有插件与 `//` 注释；重复运行不会重复添加。
+- 打印配置路径、备份路径和重启提示。
+
+常用参数：
+
+```bash
+node scripts/install.mjs --dry-run         # 只预览，不写盘
+node scripts/install.mjs --no-register     # 只装 commands/agents，不改 opencode.json
+node scripts/install.mjs --project         # 装到当前项目 .opencode/ + 项目根 opencode.json
+node scripts/install.mjs --force           # 覆盖用户/其他插件的同名 agent（默认跳过）
+```
+
+Windows 可直接用 PowerShell 薄包装：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+手动注册（与安装器等价，把路径换成你的 clone 目录）：
+
+```json
 {
-  "plugins": ["file:///path/to/opencode-nightmare/src"]
+  "plugins": ["file:///abs/path/to/opencode-nightmare/src"]
 }
 ```
+
+装完**重启 OpenCode / TUI** 让插件、命令和 TUI 组件重新加载。
 
 > 需要 opencode v2.0.26（本机实测）与对应 `@opencode/plugin` 2.0.26：插件用 `Plugin.define({ id, setup })` 注册。
 > `file://` 必须指向含 `index.ts` 的目录（即 `.../opencode-nightmare/src`）；v2.0.26 只在该目录下找
@@ -43,7 +75,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 | `budget.soft/hard.{limit,unit}` | `soft 100000 tokens / hard 200000 tokens` | soft 超限仅 `warn` 参考（永不阻断）；hard 超限抛错终止一切（含 commit）；`hard>=soft` 同单位时自动钳制 |
 | `refineAfterAccept` | `false` | 验收无不足且预算充足时做一次 polish，否则直接通过 |
 | `context.warnAt/forceAt/action` | `0.7/0.9/ask` | 接近阈值自判提示；达强制值 `action:compact` 且宿主有 `client.session.compact` 才调宿主 compact，缺失/失败时只记日志降级提示（server 侧 context 不转人工确认；TUI 设置对话框的 confirm 是另一条设置变更流程） |
-| `disabledTools` | `["question"]` | 执行前拦截并说明原因；默认拦 `question`（无人值守时它会等待人工输入）。可在设置里增删，清空即全部放行 |
+| `disabledTools` | `["question"]` | 执行前拦截并说明原因；默认拦 `question`（无人值守时它会等待人工输入）。TUI 设置里是可勾选列表（`tools.list`，逐个切换/清空），也可在配置里直接增删；清空即全部放行 |
 | `permissions.mode` | `sandbox` | 全局权限开关：`sandbox`（默认，外部工具 advisory warn）/`full`（普通工具不拦截）；denylist 破坏性指令（`rm -rf /`、`mkfs`、`dd`、fork 炸弹、包管理器装/更、`/etc /boot /sys /proc` 写、`chmod -R 777 /` 等 13 项，见 `docs/PERMISSIONS.md`）在 `before` 门首行强制拒绝，`full` 也绕不过 |
 | `autoCommit` | `false` | 默认不提交；`true` 才注册自主提交工具，且不绕过预算/禁用 |
 | `profileAutoCollect` | `false` | 工具结果文本自动记入偏好片段缓冲（默认关，避免测试日志/命令输出污染 mirror；`NIGHTMARE_PROFILE_AUTOCOLLECT=1` 可开） |
@@ -68,9 +100,9 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
   （`nightmare_persona_*` 是用户画像，跟具体 agent 无关）。全局画像 `persona`
   会持久化到 `nightmare.config.json` 并在启动时回填，跨会话/重连共享。
 - 自动模式（`autoRun`，默认开）：`session.created` 时对 **root 会话**（有 `parentID` 的子会话一律跳过）自动建 `forked` run 台账；该会话首条请求把接收提示（`buildAcceptPrompt`）一次性追加到**出站 system prompt**，用户的可见消息文本保持原样。宿主缺 `context` hook 时才回退到 `prompt.text` 追加；两者都缺则只建台账、不注入。台账是内存态，重启清零。
-- 设置分层：**全局**设置（`/nightmare_settings_global` 或 `settings.set {scope:"global"}`）是持久化默认值，写入 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`），新会话继承、重连不回退；**会话内**设置（默认 `scope:"session"`，`/nightmare-settings`）只覆盖当前会话，仅存内存、不写配置文件，其他/新会话仍用全局值。`settings.get` 接受 `{sessionID, scope}` 返回对应快照；`settings.set` 回包含 `scope`/`sessionID`/`persisted`/`configPath`。
+- 设置分层：**全局**设置（`/nightmare_settings_global` 或 `settings.set {scope:"global"}`）是持久化默认值，写入 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`），新会话继承、重连不回退；**会话内**设置（默认 `scope:"session"`，`/nightmare-settings`）只覆盖当前会话，持久化到 state 文件（`~/.local/state/opencode/nightmare/sessions.json`，可用 `NIGHTMARE_SESSION_STATE` 覆盖），不写 `nightmare.config.json`；其他/新会话仍用全局值，重启后本会话的覆盖仍在。`settings.get` 接受 `{sessionID, scope}` 返回对应快照；`settings.set` 回包含 `scope`/`sessionID`/`persisted`/`configPath`。
 - 子代理并发：`subagentConcurrency`（1..5，默认 5）是**同时运行**上限，不是总量上限；通过 orchestrator system prompt 注入，跑完一个槽位可继续开，任务内总子代理数不封顶。
-- 会话级开关：`nightmare_session_control {op:"disable"|"enable"|"status"}` 可关掉单个会话的插件（预算/上下文门、Mirror、自动注入、其他 `nightmare_*` 工具全部停用），**破坏性 denylist 仍强制**；TUI 侧栏也有对应开关（RPC `session.set`，状态来自 `status.get` 的 `disabled`）。
+- 会话级开关：`nightmare_session_control {op:"disable"|"enable"|"status"}` 可关掉单个会话的插件（预算/上下文门、Mirror、自动注入、其他 `nightmare_*` 工具全部停用），**破坏性 denylist 仍强制**；TUI 侧栏也有对应开关（RPC `session.set`，状态来自 `status.get` 的 `disabled`）。开关状态持久化，重启不会再自己变回“开启”。
 - `todoStore`（`list/add/update`，按调用方 session 桥接）为真实现；`setStatus` 清空列表时自动跑验收链（结论只记录，最多 fix 2 轮，不自启新 agent）。
 - 旧单轨配置 `{ budget: { unit, limit, onExceeded } }` 仅作兼容（非 canonical）：`limit`→soft+hard 同值；`onExceeded:"stop"` 保留 hard 阻断；其余值（含旧值 `confirm`，等价于 `warn`，只告警永不阻断——server 侧无 confirm 交互；TUI 设置对话框的 confirm 只用于设置变更）只走 soft 语义（hard 停放于不可达上限）。新配置请直接写双轨 `soft`/`hard`。
 - 禁用示例：`"disabledTools": ["question"]` 后调用 question 会直接返回 `nightmare: tool "question" is disabled…`。
@@ -96,6 +128,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
     `unavailable`，设置不可编辑。
   - `/nightmare_stop`（别名 `/nightmare-stop`）：停止当前会话的 nightmare（RPC `session.set {disabled:true}`），
     预算/上下文门、Mirror、自动注入与其他 `nightmare_*` 工具全部停用，破坏性 denylist 仍强制；`/nightmare-on` 恢复。
+  - `/budget-refresh`：清空**当前会话的预算消耗值**和 hard kill 标记，soft/hard 设定值不变；用 baseline 抵消 host 累计 token，所以刷新后不会立刻再次触发 hard。hard 被锁时也可用（RPC `budget.reset` 不经过预算门）。
   - `/nightmare-status`：当前会话的只读文本快照（侧栏隐藏时尤其有用）。
   - `/nightmare_quota`：读取 `@slkiser/opencode-quota` 的本地缓存，展示 provider 余额/配额；
     无网络、无写入，显示真实缓存年龄（>6h 标 stale），空缓存如实提示。
@@ -113,15 +146,15 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
   同语义）。安装（不装包、不起实例，幂等可重跑）：
 
 ```bash
-node scripts/install.mjs                    # 跨平台（推荐）：commands + assesser/testflight agents
-bash scripts/install-commands.sh            # Unix/Git Bash 等价入口
-node scripts/install.mjs --project          # 项目级 → 当前目录 .opencode/
+node scripts/install.mjs                    # 跨平台（推荐）：链接 commands/agents + 注册插件到 opencode.json
+node scripts/install.mjs --no-register      # 只装命令/agent，不改 opencode.json
+node scripts/install.mjs --project          # 项目级 → 当前目录 .opencode/ + 项目根 opencode.json
 node scripts/install.mjs --dry-run          # 只预览不写盘
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1   # Windows 包装
-ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（重进程不启动）
+ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（不启动进程）
 ```
 
-安装器只替换自己的软链/同内容副本；用户或 OMO 拥有的同名文件默认跳过，`--force` 才覆盖。
+安装器会先备份 `opencode.json`（`opencode.json.bak.<timestamp>`），保留已有插件和注释；只替换自己的软链/同内容副本，用户或 OMO 拥有的同名文件默认跳过，`--force` 才覆盖。`install-commands.sh` 是仅链接文件的旧入口，不注册插件。
 
 ## 终端 TUI 侧栏实现（`src/tui.tsx`，独立 `./tui` 部分）
 
@@ -135,10 +168,11 @@ ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（重进�
   plugin 增量 usage 标 `est.`（compact 为 `~`），host 累计缺失显示 `host —`；没有本地
   默认值，不编造数字。长文本按布局截断；session id 只显示末 4 位；RPC 错误折叠并 redact
   明显凭证；不渲染 transcript、工具输出或完整路径。
-- 会话设置：`settings.set` 默认 `scope:"session"`，只写本会话内存覆盖，**不写配置文件**，
-  其他/新会话不受影响。全局设置：`scope:"global"` 先改内存，再把变更子集合并写回
-  `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`，保留未知键）；重连由
-  `loadConfig` 读回，不再回退出厂值。回包含 `scope`/`sessionID`/`persisted`/`configPath`，
+- 会话设置：`settings.set` 默认 `scope:"session"`，只写本会话覆盖，持久化到 state 文件
+  （`~/.local/state/opencode/nightmare/sessions.json`，`NIGHTMARE_SESSION_STATE` 可覆盖；LRU 100 会话），
+  **不写配置文件**，其他/新会话不受影响，重启后本会话覆盖仍在。全局设置：`scope:"global"` 先改内存，
+  再把变更子集合并写回 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`，保留未知键）；
+  重连由 `loadConfig` 读回，不再回退出厂值。回包含 `scope`/`sessionID`/`persisted`/`configPath`，
   失败时 `persistError` 如实上报。TUI 仍不直接写 `opencode.json`/配置文件；无法连接 RPC 时，
   设置显示/编辑均为 unavailable。
 - Mirror 仍为 server-side 自动运行（`session.execution.succeeded` 后同会话 generate，
@@ -150,7 +184,9 @@ ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（重进�
 
 ```bash
 cd opencode-nightmare && npm run typecheck     # 覆盖 src/**/*.ts 与 src/**/*.tsx
-node scripts/quota-regression.test.mjs          # 只读 quota 缓存解析（11 例）
+node scripts/quota-regression.test.mjs          # 只读 quota 缓存解析
+node scripts/session-state-regression.test.mjs  # 会话覆盖/开关/baseline 持久化
+node scripts/install-regression.test.mjs        # 安装器注册/备份/幂等/项目级
 node -e "import('./src/index.ts')"             # 由 opencode 侧 ts-loader 加载（裸 node 不直接跑 ts）
 ```
 实际以宿主加载为准：在 OpenCode 中打开项目，确认 7+1 个 `nightmare_*` 工具可见、超预算/禁用行为符合 DESIGN.md 矩阵。

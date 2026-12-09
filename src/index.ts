@@ -17,6 +17,8 @@ import {
   recordHostUsage,
   getHostUsage,
   getAuthoritativeUsage,
+  resetUsage,
+  setUsageBaseline,
   aggregateModelUsage,
 } from "./usage.js"
 import type { ModelUsageLine } from "./usage.js"
@@ -25,10 +27,12 @@ import {
   checkSoft,
   checkHard,
   assertNotKilled,
+  clearKilled,
   DEFAULT_SOFT,
   DEFAULT_HARD,
 } from "./budget.js"
 import type { BudgetTrack } from "./budget.js"
+import { loadSessionState, patchSessionState } from "./session-state.js"
 import { defaultTodoStore, asLegacyTodoStore } from "./todo.js"
 import type { TodoSnapshot as TodoForkSnapshot } from "./todo.js"
 import {
@@ -735,6 +739,8 @@ function getFixRounds(sessionID: string): number {
 // and profile auto-collect are off, auto-run is off, and every nightmare_* tool
 // except nightmare_session_control is refused.
 const sessionDisabled = new Set<string>()
+/** True while buildNightmare restores persisted state; suppress write-back. */
+let sessionStateRestoring = false
 
 export function isSessionDisabled(sessionID: string): boolean {
   return sessionDisabled.has(sessionID || "default")
@@ -743,9 +749,11 @@ export function isSessionDisabled(sessionID: string): boolean {
 export function setSessionDisabled(sessionID: string, disabled: boolean): boolean {
   const sid = sessionID || "default"
   if (!disabled) {
-    sessionDisabled.delete(sid)
+    const changed = sessionDisabled.delete(sid)
+    if (changed && !sessionStateRestoring) patchSessionState(sid, { disabled: false })
     return false
   }
+  const changed = !sessionDisabled.has(sid)
   sessionDisabled.delete(sid)
   sessionDisabled.add(sid)
   while (sessionDisabled.size > 50) {
@@ -753,6 +761,7 @@ export function setSessionDisabled(sessionID: string, disabled: boolean): boolea
     if (oldest === undefined) break
     sessionDisabled.delete(oldest)
   }
+  if (changed && !sessionStateRestoring) patchSessionState(sid, { disabled: true })
   return true
 }
 
@@ -985,6 +994,32 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       for (const [key, value] of sessionSettings) {
         if (value === oldest) { sessionSettings.delete(key); break }
       }
+    }
+    // Per-session settings survive a reconnect; new sessions still have no
+    // entry here and therefore keep inheriting the global defaults.
+    if (!sessionStateRestoring) {
+      patchSessionState(sid, { settings: next as Record<string, unknown> })
+    }
+  }
+  // Restore persisted session state BEFORE any gate/status read. Disabled is
+  // restored through the normal setter (write-back suppressed) so the same
+  // 50-session cap applies; settings/baselines are plain maps.
+  {
+    const persisted = loadSessionState()
+    sessionStateRestoring = true
+    try {
+      for (const [sid, rec] of Object.entries(persisted.sessions)) {
+        if (!sid || !rec || typeof rec !== "object") continue
+        if (rec.settings && typeof rec.settings === "object" && !Array.isArray(rec.settings)) {
+          rememberSessionSettings(sid, rec.settings as SessionSettings)
+        }
+        if (rec.disabled === true) setSessionDisabled(sid, true)
+        if (rec.usageBaseline) {
+          setUsageBaseline(sid, rec.usageBaseline.tokens, rec.usageBaseline.usd)
+        }
+      }
+    } finally {
+      sessionStateRestoring = false
     }
   }
   /** Effective config for one session: global cfg overlaid with session edits. */
@@ -1559,6 +1594,57 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     },
     "clock.set": async (input: unknown): Promise<unknown> => clockSet(input),
     "clock.clear": async (input: unknown): Promise<unknown> => clockClear(input),
+    "budget.reset": async (input: unknown): Promise<unknown> => {
+      const rec = isRecord(input) ? input : {}
+      const sid = typeof rec.sessionID === "string" && rec.sessionID ? rec.sessionID : "default"
+      // Clear both halves of the lock: the consumption baseline (host totals
+      // are cumulative, so a counter reset alone would be re-added on the next
+      // snapshot) and the sticky hard-kill marker. Configured limits untouched.
+      const reset = resetUsage(sid)
+      clearKilled(sid)
+      const persisted = patchSessionState(sid, { usageBaseline: reset.baseline })
+      try {
+        await syncHostUsage(sid, false)
+      } catch {
+        /* unknown stays unknown */
+      }
+      const used = getAuthoritativeUsage(sid)
+      const models = await collectModels(sid, false)
+      return {
+        ok: true,
+        sessionID: sid,
+        baseline: reset.baseline,
+        before: reset.before,
+        used,
+        persisted,
+        status: statusSnapshotFor(sid, models),
+      }
+    },
+    "tools.list": async (): Promise<unknown> => {
+      try {
+        const domain = (host as {
+          tool?: { list?: () => Promise<unknown> }
+        }).tool
+        const raw = await domain?.list?.()
+        const rows = Array.isArray(raw) ? raw : []
+        const names: string[] = []
+        for (const row of rows) {
+          if (!isRecord(row) || typeof row.id !== "string") continue
+          if (row.id === "nightmare_session_control") continue
+          names.push(row.id)
+        }
+        return {
+          ok: true,
+          tools: [...new Set(names)].sort((a, b) => a.localeCompare(b)),
+        }
+      } catch (e) {
+        return {
+          ok: false,
+          tools: [],
+          error: e instanceof Error ? e.message : String(e),
+        }
+      }
+    },
     "quota.get": async (input: unknown): Promise<unknown> => {
       const rec = isRecord(input) ? input : {}
       const report = await quotaTool.execute(rec)
@@ -2357,6 +2443,24 @@ export default Plugin.define({
             execute: async (invocation: { sessionID: string }) => {
               const report = await quotaCmd.execute({})
               await postCommandNote(invocation.sessionID, report)
+            },
+          })
+          editor.add({
+            name: "budget-refresh",
+            description:
+              "Clear this session's budget consumption and hard-kill marker (soft/hard limits stay unchanged).",
+            execute: async (invocation: { sessionID: string }) => {
+              const res = await built.rpcHandlers["budget.reset"]({
+                sessionID: invocation.sessionID,
+              }) as { ok?: boolean; used?: { tokens?: number; usd?: number }; error?: string }
+              const tokens = typeof res?.used?.tokens === "number" ? res.used.tokens : 0
+              const usd = typeof res?.used?.usd === "number" ? res.used.usd : 0
+              await postCommandNote(
+                invocation.sessionID,
+                res?.ok === false
+                  ? `预算刷新失败：${res.error ?? "unknown error"}`
+                  : `预算消耗已清空（设定值不变）：tokens=${tokens}, usd=${usd}。`,
+              )
             },
           })
         })

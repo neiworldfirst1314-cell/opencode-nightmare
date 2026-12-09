@@ -122,16 +122,25 @@ checkHard(hard: BudgetTrack, sessionID: string): HardState // sets kill marker o
 getBudgetDualState(cfg: DualBudgetConfig, sessionID: string): DualBudgetState
 isKilled(sessionID: string): boolean   // read-only; LRU-refresh only if present
 markKilled(sessionID: string): void
+clearKilled(sessionID: string): boolean // /budget-refresh: drop the sticky marker
 assertNotKilled(sessionID: string): void // throws if killed
 killedSessionCount(): number           // diagnostics only
 ```
 
 ## 5. Boundaries (honest limits)
 
-- **Process restart zeroes everything**: usage counters (`usage.ts`) and kill
-  markers (this module) are both in-memory with no persistence. After a
-  restart a previously killed session is unblocked and recounts from zero.
-  Document this wherever budget numbers are shown.
+- **Kill markers are in-memory; consumption baseline is durable**: the sticky
+  kill set still resets on process restart. Raw counters/snapshots are also
+  in-memory, but `/budget-refresh` records a per-session baseline in
+  `session-state.ts`, so after a reconnect the host's cumulative total is
+  reduced by that baseline instead of resurrecting the old consumption.
+  Configured soft/hard limits are never changed by a refresh.
+- **/budget-refresh is the recovery path**: it clears the kill marker and
+  captures the current raw usage as the new baseline. Run it from the TUI
+  (`/budget-refresh`) or the `budget.reset` RPC; the RPC is not gated by the
+  budget hook, so it also works while the session is hard-killed. Use
+  `clearKilled(sessionID)` from `budget.ts` + `resetUsage(sessionID)` from
+  `usage.ts` when wiring another client.
 - **Non-tool consumption cannot be intercepted**: only `tool.execute.after`
   events accumulate usage. Prompt/context tokens consumed outside tool calls
   (idle context growth, host-side summarization, direct LLM calls that emit no

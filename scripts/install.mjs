@@ -1,58 +1,75 @@
 #!/usr/bin/env node
-// install.mjs — cross-platform installer for opencode-nightmare commands/agents.
+// install.mjs — cross-platform installer for opencode-nightmare.
 //
 // Installs:
 //   commands/*.md          -> <base>/commands/<name>.md
 //   agents/assesser.md     -> <base>/agents/assesser.md
 //   agents/testflight.md   -> <base>/agents/testflight.md
+// and registers this checkout in opencode.json:
+//   "plugins": ["file:///abs/path/to/opencode-nightmare/src"]
 //
 // Base directory:
 //   --global (default)  $XDG_CONFIG_HOME/opencode, else ~/.config/opencode
 //                       (on Windows: %USERPROFILE%\.config\opencode)
-//   --project           <cwd>/.opencode
+//   --project           <cwd>/.opencode for commands/agents; config is
+//                       <cwd>/opencode.json (or <cwd>/.opencode/opencode.json
+//                       when that already exists and the root one does not).
 //
 // Symlinks are preferred. Windows file symlinks may require Developer Mode or
 // admin rights; on EPERM/EACCES the file is copied and reported as
 // "copied (no symlink privilege)". Existing destinations are replaced, so
 // re-running is idempotent.
 //
+// The config edit preserves comments/formatting by inserting one entry into
+// the plugins array; opencode.json is backed up first. Use --no-register to
+// skip config changes.
+//
 // Node.js >= 18, zero dependencies.
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const MIN_NODE_MAJOR = 18;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMMANDS_SRC = path.join(ROOT, "commands");
 const AGENTS_SRC = path.join(ROOT, "agents");
+const PLUGIN_SRC = path.join(ROOT, "src");
 const AGENT_NAMES = ["assesser", "testflight"];
 
-const HELP = `install.mjs - install opencode-nightmare commands and agents (Node >= 18, zero dependencies)
+const HELP = `install.mjs - install opencode-nightmare (Node >= 18, zero dependencies)
 
 Usage:
   node scripts/install.mjs [options]
 
 Options:
-  --global      Install into the opencode user config directory (default):
-                $XDG_CONFIG_HOME/opencode, or ~/.config/opencode when unset.
-                On Windows this is %USERPROFILE%\\.config\\opencode.
-  --project     Install into <cwd>/.opencode.
-  --dry-run     Print planned actions without writing anything.
-  --force       Replace an existing destination even if it is NOT this
-                installer's symlink/copy (e.g. an OMO-owned agent file).
-                Without --force such files are skipped with a warning.
-  -h, --help    Show this help.
+  --global        Install into the opencode user config directory (default):
+                  $XDG_CONFIG_HOME/opencode, or ~/.config/opencode when unset.
+                  On Windows this is %USERPROFILE%\\.config\\opencode.
+  --project       Install into <cwd>/.opencode and register the plugin in
+                  <cwd>/opencode.json.
+  --no-register   Only link commands/agents; do not edit opencode.json.
+  --dry-run       Print planned actions without writing anything.
+  --force         Replace an existing destination even if it is NOT this
+                  installer's symlink/copy (e.g. an OMO-owned agent file).
+                  Without --force such files are skipped with a warning.
+  -h, --help      Show this help.
 
 Installed files:
   commands/*.md          -> <base>/commands/<name>.md
   agents/assesser.md     -> <base>/agents/assesser.md
   agents/testflight.md   -> <base>/agents/testflight.md
+  opencode.json          -> plugins += "file:///.../opencode-nightmare/src"
 
 Notes:
+  - The plugin is a source checkout: no npm install/build step is required;
+    OpenCode loads src/index.ts (server) and src/tui.tsx (TUI).
   - Symlinks are used when possible and existing destinations are replaced,
     so re-running this installer is idempotent.
+  - opencode.json is backed up as opencode.json.bak.<timestamp> before the
+    first change. Comments/formatting are preserved; the result is validated
+    as JSON/JSONC before writing.
   - Windows file symlinks may require Developer Mode or admin rights. When
     symlink creation fails with EPERM/EACCES the file is copied and reported
     as "copied (no symlink privilege)".
@@ -62,16 +79,24 @@ Windows wrapper: powershell -ExecutionPolicy Bypass -File scripts\\install.ps1
 `;
 
 function parseArgs(argv) {
-  const opts = { mode: "global", dryRun: false, help: false, force: false };
+  const opts = {
+    mode: "global",
+    dryRun: false,
+    help: false,
+    force: false,
+    register: true,
+  };
   for (const arg of argv) {
     if (arg === "--global") opts.mode = "global";
     else if (arg === "--project") opts.mode = "project";
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--force") opts.force = true;
+    else if (arg === "--no-register") opts.register = false;
+    else if (arg === "--register") opts.register = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else {
       throw new Error(
-        `unknown argument: ${arg} (use --global, --project, --dry-run, --force or --help)`,
+        `unknown argument: ${arg} (use --global, --project, --no-register, --dry-run, --force or --help)`,
       );
     }
   }
@@ -207,9 +232,174 @@ function linkOrCopy(src, dest, force) {
   }
 }
 
+// ---------------------------------------------------------------- opencode.json registration
+
+function resolveConfigFile(mode) {
+  if (mode !== "project") return path.join(resolveBase("global"), "opencode.json");
+  const root = path.resolve(process.cwd(), "opencode.json");
+  const nested = path.resolve(process.cwd(), ".opencode", "opencode.json");
+  // Respect an existing nested project config; otherwise create the root one.
+  if (isFile(nested) && !isFile(root)) return nested;
+  return root;
+}
+
+/** Strip // and /* *​/ comments plus trailing commas (string-aware). */
+function stripJsonc(text) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  let line = false;
+  let block = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const n = text[i + 1];
+    if (line) {
+      if (c === "\n") {
+        line = false;
+        out += c;
+      }
+      continue;
+    }
+    if (block) {
+      if (c === "*" && n === "/") {
+        block = false;
+        i++;
+      }
+      continue;
+    }
+    if (inString) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      out += c;
+      continue;
+    }
+    if (c === "/" && n === "/") {
+      line = true;
+      i++;
+      continue;
+    }
+    if (c === "/" && n === "*") {
+      block = true;
+      i++;
+      continue;
+    }
+    out += c;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function parseConfig(text, file) {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  let data;
+  try {
+    data = JSON.parse(stripJsonc(trimmed));
+  } catch (err) {
+    throw new Error(
+      `refusing to edit ${file}: not valid JSON/JSONC (${err.message}). ` +
+        "Add the plugin URL manually to the \"plugins\" array.",
+    );
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(`refusing to edit ${file}: config root is not an object.`);
+  }
+  return data;
+}
+
+function samePlugin(a, b) {
+  return String(a).replace(/\/+$/, "") === String(b).replace(/\/+$/, "");
+}
+
+function findPluginList(data) {
+  if (Array.isArray(data.plugins)) return data.plugins;
+  if (Array.isArray(data.plugin)) return data.plugin; // legacy singular key
+  return null;
+}
+
+/** Insert one entry into an existing plugins array, preserving comments. */
+function addPluginEntry(text, url) {
+  const quoted = JSON.stringify(url);
+  const match = text.match(/"plugins"\s*:\s*\[/) || text.match(/"plugin"\s*:\s*\[/);
+  if (match && match.index !== undefined) {
+    const at = match.index + match[0].length;
+    const rest = text.slice(at);
+    const empty = /^\s*\]/.test(rest);
+    const insertion = empty ? `\n    ${quoted}\n  ` : `\n    ${quoted},\n    `;
+    return text.slice(0, at) + insertion + rest;
+  }
+  if (/"plugins"\s*:/.test(text) || /"plugin"\s*:/.test(text)) {
+    throw new Error('opencode.json has a non-array plugin entry; add the URL manually.');
+  }
+  const brace = text.indexOf("{");
+  if (brace < 0) throw new Error("opencode.json has no opening brace; add the URL manually.");
+  return text.slice(0, brace + 1) + `\n  "plugins": [${quoted}],` + text.slice(brace + 1);
+}
+
+function timestamp() {
+  return new Date()
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\..+$/, "")
+    .replace("T", "-");
+}
+
+function registerPlugin(opts) {
+  if (!isFile(path.join(PLUGIN_SRC, "index.ts"))) {
+    throw new Error(`plugin source not found: ${path.join(PLUGIN_SRC, "index.ts")}`);
+  }
+  const url = pathToFileURL(PLUGIN_SRC).href;
+  const configPath = resolveConfigFile(opts.mode);
+  const exists = isFile(configPath);
+
+  if (exists) {
+    const text = fs.readFileSync(configPath, "utf8");
+    const data = parseConfig(text, configPath);
+    const list = findPluginList(data);
+    if (list && list.some((entry) => samePlugin(entry, url))) {
+      console.log(`plugin already registered: ${url}`);
+      console.log(`  config: ${configPath}`);
+      return;
+    }
+  }
+
+  if (opts.dryRun) {
+    console.log(`would register plugin: ${url}`);
+    console.log(`  config: ${configPath}${exists ? " (backup first)" : " (new file)"}`);
+    return;
+  }
+
+  let next;
+  let backup;
+  if (exists) {
+    const text = fs.readFileSync(configPath, "utf8");
+    next = addPluginEntry(text, url);
+    backup = `${configPath}.bak.${timestamp()}`;
+    fs.copyFileSync(configPath, backup);
+  } else {
+    next = `{\n  "$schema": "https://opencode.ai/config.json",\n  "plugins": [${JSON.stringify(url)}]\n}\n`;
+  }
+  // Validate the final document before replacing anything.
+  parseConfig(next, configPath);
+  ensureDir(path.dirname(configPath));
+  fs.writeFileSync(configPath, next);
+  console.log(`registered plugin: ${url}`);
+  console.log(`  config: ${configPath}`);
+  if (backup) console.log(`  backup: ${backup}`);
+}
+
 function install(opts) {
   const base = resolveBase(opts.mode);
   const { commandFiles, agentFiles } = collectSources();
+
+  // Register before writing links: a bad opencode.json aborts without a
+  // half-installed state.
+  if (opts.register) registerPlugin(opts);
 
   const commandDestDir = path.join(base, "commands");
   const agentDestDir = path.join(base, "agents");
@@ -271,6 +461,12 @@ function install(opts) {
       `note: ${copied} file(s) copied instead of linked (symlink not permitted on this system).`,
     );
   }
+  if (!opts.register) {
+    console.log(
+      'note: --no-register used; add the plugin URL to the "plugins" array of opencode.json manually.',
+    );
+  }
+  console.log("next: restart OpenCode/TUI so the plugin and commands load.");
   console.log("re-running this installer is idempotent.");
 }
 
