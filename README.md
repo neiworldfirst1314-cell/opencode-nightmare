@@ -55,7 +55,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 
 ## 使用
 
-- 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar`（server 侧自定义只读工具，返回 settings/todo/tokens/compacts 四段 JSON 视图；**不是** TUI 原生侧栏，原生侧栏见 `src/tui.tsx`） / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`；画像工具：`nightmare_persona_get/set` / `nightmare_prefs_get/append/merge` / `nightmare_profile_distill`（collect/pending/clear，超限拒绝+精简提示） / `nightmare_mirror`（画像总结 plan/apply，写经 setPersona/mergePrefs 受控回写）；写工具（需 `confirm:true` 显式授权 + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
+- 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar`（server 侧自定义只读工具，返回 settings/todo/tokens/compacts 四段 JSON 视图；**不是** TUI 原生侧栏，原生侧栏见 `src/tui.tsx`） / `nightmare_quota`（只读 quota 缓存：provider 余额/配额，无网络/无写入，见 `docs/QUOTA.md`） / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`；画像工具：`nightmare_persona_get/set` / `nightmare_prefs_get/append/merge` / `nightmare_profile_distill`（collect/pending/clear，超限拒绝+精简提示） / `nightmare_mirror`（画像总结 plan/apply，写经 setPersona/mergePrefs 受控回写）；写工具（需 `confirm:true` 显式授权 + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
 - 流程台账与时钟：`nightmare_run`（start/accept/compare/resume/report，纯数据台账；todo 清空时 run 内走 needs-assess，非 run 沿旧自动验收） / `nightmare_clock_set` / `nightmare_clock_get` / `nightmare_clock_clear`（`Date.now()` 存 deadline，查询时现算；覆盖写须 `confirm:true`；超时只报告，是否停由 budget/assess 门决定；进程重启清零）。
 - 提交策略：默认只有 `nightmare_commit_preview`（展示 `status`+`diffstat` 供人批准，不提交）；`autoCommit:true` 才出现 `nightmare_commit`。
 - 用量口径：预算与侧栏用宿主 `session.get` / `session.usage.updated` 的**累计快照**
@@ -68,7 +68,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
   （`nightmare_persona_*` 是用户画像，跟具体 agent 无关）。全局画像 `persona`
   会持久化到 `nightmare.config.json` 并在启动时回填，跨会话/重连共享。
 - 自动模式（`autoRun`，默认开）：`session.created` 时对 **root 会话**（有 `parentID` 的子会话一律跳过）自动建 `forked` run 台账；该会话首条请求把接收提示（`buildAcceptPrompt`）一次性追加到**出站 system prompt**，用户的可见消息文本保持原样。宿主缺 `context` hook 时才回退到 `prompt.text` 追加；两者都缺则只建台账、不注入。台账是内存态，重启清零。
-- 设置持久化：TUI/`settings.set` 的 budget、context、permissions、mirror、refine、orchestratorPersona、subagentConcurrency 变更会合并写回 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`），重连后不再回退出厂值；回包含 `persisted`/`configPath`。
+- 设置分层：**全局**设置（`/nightmare_settings_global` 或 `settings.set {scope:"global"}`）是持久化默认值，写入 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`），新会话继承、重连不回退；**会话内**设置（默认 `scope:"session"`，`/nightmare-settings`）只覆盖当前会话，仅存内存、不写配置文件，其他/新会话仍用全局值。`settings.get` 接受 `{sessionID, scope}` 返回对应快照；`settings.set` 回包含 `scope`/`sessionID`/`persisted`/`configPath`。
 - 子代理并发：`subagentConcurrency`（1..5，默认 5）是**同时运行**上限，不是总量上限；通过 orchestrator system prompt 注入，跑完一个槽位可继续开，任务内总子代理数不封顶。
 - 会话级开关：`nightmare_session_control {op:"disable"|"enable"|"status"}` 可关掉单个会话的插件（预算/上下文门、Mirror、自动注入、其他 `nightmare_*` 工具全部停用），**破坏性 denylist 仍强制**；TUI 侧栏也有对应开关（RPC `session.set`，状态来自 `status.get` 的 `disabled`）。
 - `todoStore`（`list/add/update`，按调用方 session 桥接）为真实现；`setStatus` 清空列表时自动跑验收链（结论只记录，最多 fix 2 轮，不自启新 agent）。
@@ -86,12 +86,19 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
   四段 JSON 视图；它不是 TUI 原生侧栏、不挂载 TUI、不推送、不常驻。原生侧栏（`src/tui.tsx`）
   与 JSON 工具是两个独立能力，文档中不要混称。
 - TUI slash（`context.keymap.layer`，同时进命令面板）：
-  - `/nightmare-settings`：server-first 编辑 permissions.mode、budget soft/hard、
-    context warn/force/action、mirror target、refineAfterAccept。设置走 server RPC
-    `settings.set`，必须由服务器返回 `applied` 且返回/重读快照确认后才报告成功；
+  - `/nightmare-settings`：编辑**当前会话**的 permissions.mode、budget soft/hard、
+    context warn/force/action、mirror target、refineAfterAccept 等；默认 `scope:"session"`，
+    只影响当前会话、不写配置文件，其他/新会话仍用全局值。
+  - `/nightmare_settings_global`（别名 `/nightmare-settings-global`）：编辑**全局默认值**，
+    持久化写入 `NIGHTMARE_CONFIG`；新会话继承，当前会话没有自己的覆盖时也立即跟随。
+  - 两种设置都走 server RPC `settings.set`，必须由服务器返回 `applied` 且返回/重读快照确认后才报告成功；
     clamp、拒绝、RPC 失败显示 warning/error，不假装已应用；RPC 不可用时侧栏显示
     `unavailable`，设置不可编辑。
+  - `/nightmare_stop`（别名 `/nightmare-stop`）：停止当前会话的 nightmare（RPC `session.set {disabled:true}`），
+    预算/上下文门、Mirror、自动注入与其他 `nightmare_*` 工具全部停用，破坏性 denylist 仍强制；`/nightmare-on` 恢复。
   - `/nightmare-status`：当前会话的只读文本快照（侧栏隐藏时尤其有用）。
+  - `/nightmare_quota`：读取 `@slkiser/opencode-quota` 的本地缓存，展示 provider 余额/配额；
+    无网络、无写入，显示真实缓存年龄（>6h 标 stale），空缓存如实提示。
   - `/nightmare-about`：配置/安全说明（RPC 不可用也可打开）。
   - 侧栏 `plugin` 行：一键切换本会话插件开关（RPC `session.set`，server 确认后才翻转）。
     关闭后侧栏显示 `plugin off · denylist still enforced`，其他 `nightmare_*` 工具被拒。
@@ -123,15 +130,17 @@ ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（重进�
   经**无 package exports 的 `src` 目录**发现 `index.ts` 与 `tui.tsx`（`exports` 映射
   仅作说明，宿主不解析它）；`tsc --noEmit` 覆盖 `src/**/*.tsx`。
 - 侧栏数据只来自 server RPC：`status.get`（budget/usage/context/clock/todo/mirror/disabled）、
-  `settings.get`（设置快照）、`settings.set`（设置写入）、`session.set`（本会话插件开关）、
-  `clock.clear`（清除 deadline）。
+  `settings.get`（`{sessionID, scope}` 快照）、`settings.set`（`scope:"session"|"global"` 写入）、
+  `session.set`（本会话插件开关）、`clock.clear`（清除 deadline）、`quota.get`（只读余额/配额缓存）。
   plugin 增量 usage 标 `est.`（compact 为 `~`），host 累计缺失显示 `host —`；没有本地
   默认值，不编造数字。长文本按布局截断；session id 只显示末 4 位；RPC 错误折叠并 redact
   明显凭证；不渲染 transcript、工具输出或完整路径。
-- 设置持久性：`settings.set` 先改内存，再把变更子集合并写回 `NIGHTMARE_CONFIG`
-  （未设则 `<cwd>/nightmare.config.json`，保留未知键）；重连由 `loadConfig` 读回，不再回退
-  出厂值。回包含 `persisted`/`configPath`，失败时 `persistError` 如实上报。TUI 仍不直接写
-  `opencode.json`/配置文件；无法连接 RPC 时，设置显示/编辑均为 unavailable。
+- 会话设置：`settings.set` 默认 `scope:"session"`，只写本会话内存覆盖，**不写配置文件**，
+  其他/新会话不受影响。全局设置：`scope:"global"` 先改内存，再把变更子集合并写回
+  `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`，保留未知键）；重连由
+  `loadConfig` 读回，不再回退出厂值。回包含 `scope`/`sessionID`/`persisted`/`configPath`，
+  失败时 `persistError` 如实上报。TUI 仍不直接写 `opencode.json`/配置文件；无法连接 RPC 时，
+  设置显示/编辑均为 unavailable。
 - Mirror 仍为 server-side 自动运行（`session.execution.succeeded` 后同会话 generate，
   见 `docs/MIRROR.md §5`）；TUI 只展示状态与 target，绝不触发、生成、解析或回写。
 - 无定时器/轮询：挂载、切会话、typed `context.data.on` 事件与显式 refresh 触发读取；
@@ -141,6 +150,7 @@ ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（重进�
 
 ```bash
 cd opencode-nightmare && npm run typecheck     # 覆盖 src/**/*.ts 与 src/**/*.tsx
+node scripts/quota-regression.test.mjs          # 只读 quota 缓存解析（11 例）
 node -e "import('./src/index.ts')"             # 由 opencode 侧 ts-loader 加载（裸 node 不直接跑 ts）
 ```
 实际以宿主加载为准：在 OpenCode 中打开项目，确认 7+1 个 `nightmare_*` 工具可见、超预算/禁用行为符合 DESIGN.md 矩阵。

@@ -66,6 +66,7 @@ import {
 import type { SessionFork, RestorePlan, RunRecord, RunTodoState } from "./agents/pipeline.js"
 import { createClockTools } from "./clock.js"
 import { createSidebarTool } from "./omo.js"
+import { createQuotaTool } from "./quota.js"
 import {
   listBranches,
   createBranch,
@@ -957,9 +958,65 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       ? { defaultTarget: mirrorTarget }
       : undefined,
   )
+  // ---- settings scopes ---------------------------------------------------
+  // Global config (cfg) is the persisted default every new session inherits.
+  // In-session edits are an in-memory overlay for that session only: they
+  // never touch cfg or the config file, so they cannot leak into new sessions.
+  type SessionSettings = {
+    permissionsMode?: PermissionMode
+    budget?: NightmareConfig["budget"]
+    context?: NightmareConfig["context"]
+    disabledTools?: string[]
+    mirrorTarget?: MirrorTarget
+    mirrorModel?: string | null
+    orchestratorPersona?: string
+    subagentConcurrency?: number
+    refineAfterAccept?: boolean
+  }
+  const sessionSettings = new Map<string, SessionSettings>()
+  const MAX_SESSION_SETTINGS = 100
+  const rememberSessionSettings = (sid: string, next: SessionSettings): void => {
+    // Refresh LRU position; cap so a long-lived server cannot grow unbounded.
+    sessionSettings.delete(sid)
+    sessionSettings.set(sid, next)
+    while (sessionSettings.size > MAX_SESSION_SETTINGS) {
+      const oldest = sessionSettings.values().next().value
+      if (oldest === undefined) break
+      for (const [key, value] of sessionSettings) {
+        if (value === oldest) { sessionSettings.delete(key); break }
+      }
+    }
+  }
+  /** Effective config for one session: global cfg overlaid with session edits. */
+  const effectiveCfg = (sessionID: string): NightmareConfig => {
+    const o = sessionSettings.get(sessionID || "default")
+    if (!o) return cfg
+    const mirror = { ...(cfg.mirror ?? {}) }
+    if (o.mirrorTarget !== undefined) mirror.target = o.mirrorTarget
+    if (o.mirrorModel !== undefined) mirror.model = o.mirrorModel
+    return {
+      ...cfg,
+      permissions: o.permissionsMode ? { mode: o.permissionsMode } : cfg.permissions,
+      refineAfterAccept: o.refineAfterAccept ?? cfg.refineAfterAccept,
+      budget: o.budget ?? cfg.budget,
+      context: o.context ?? cfg.context,
+      disabledTools: o.disabledTools ?? cfg.disabledTools,
+      mirror,
+      orchestratorPersona: o.orchestratorPersona ?? cfg.orchestratorPersona,
+      subagentConcurrency: o.subagentConcurrency ?? cfg.subagentConcurrency,
+    }
+  }
+  /** Session override → cfg.mirror.target → env/default (mirrorCfg). */
+  const effectiveMirrorTarget = (sessionID: string): MirrorTarget => {
+    const o = sessionSettings.get(sessionID || "default")
+    if (o?.mirrorTarget) return o.mirrorTarget
+    const t = cfg.mirror?.target
+    if (t === "persona" || t === "prefs" || t === "both") return t
+    return mirrorCfg.defaultTarget
+  }
   // Dual-track probe for the Assesser: hard-exceeded → "stop",
   // soft-exceeded → "warn", else "ok" (only "ok" counts as budget-sufficient).
-  const dualProbe = (sid: string) => dualProbeVerdict(cfg, sid)
+  const dualProbe = (sid: string) => dualProbeVerdict(effectiveCfg(sid), sid)
   const sidOf = (ctx: { sessionID?: string }) => strArg(ctx.sessionID, "default")
 
   // ---- dynamic tool defs (assess + mirror): rebuilt by settings.set so the
@@ -968,10 +1025,17 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   const readDistill = (sid: string) => pendingDistill(sid, getPersona())
   const applyResult = (sid: string, r: MirrorResultInput) => applyMirrorResult(sid, r)
   const buildDynamicTools = (): Record<string, ToolDef> => ({
-    nightmare_assess: createAssesserTool(dualProbe, assesserCfg),
-    nightmare_mirror: createMirrorTool(readDistill, applyResult, mirrorCfg),
+    nightmare_assess: createAssesserTool(dualProbe, (sid) => ({
+      refineAfterAccept: effectiveCfg(sid).refineAfterAccept ?? assesserCfg.refineAfterAccept,
+    })),
+    nightmare_mirror: createMirrorTool(readDistill, applyResult, (sid) => ({
+      defaultTarget: effectiveMirrorTarget(sid),
+    })),
   })
   const dynamicTools = buildDynamicTools()
+  // Read-only quota/balance report from the @slkiser/opencode-quota cache.
+  // No network, no writes, no credentials; exposed as a tool + RPC for the TUI.
+  const quotaTool = createQuotaTool()
 
   // Server-side session host for Mirror (same-session generate, no child
   // sessions). Bound late against the live host object.
@@ -1148,17 +1212,20 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     return { refreshed, missing }
   }
 
-  const liveSettingsSnapshot = () => ({
-    permissionsMode: cfg.permissions.mode,
-    refineAfterAccept: assesserCfg.refineAfterAccept,
-    mirrorTarget: mirrorCfg.defaultTarget,
-    mirrorModel: typeof cfg.mirror?.model === "string" && cfg.mirror.model.trim() ? cfg.mirror.model.trim() : null,
-    orchestratorPersona: cfg.orchestratorPersona ?? "",
-    subagentConcurrency: cfg.subagentConcurrency,
-    disabledTools: [...cfg.disabledTools],
-    budget: cfg.budget,
-    context: cfg.context,
-  })
+  const liveSettingsSnapshot = (sessionID = "default", scope: "session" | "global" = "session") => {
+    const e = scope === "global" ? cfg : effectiveCfg(sessionID)
+    return {
+      permissionsMode: e.permissions.mode,
+      refineAfterAccept: e.refineAfterAccept ?? assesserCfg.refineAfterAccept,
+      mirrorTarget: scope === "global" ? (cfg.mirror?.target ?? mirrorCfg.defaultTarget) : effectiveMirrorTarget(sessionID),
+      mirrorModel: typeof e.mirror?.model === "string" && e.mirror.model.trim() ? e.mirror.model.trim() : null,
+      orchestratorPersona: e.orchestratorPersona ?? "",
+      subagentConcurrency: e.subagentConcurrency,
+      disabledTools: [...e.disabledTools],
+      budget: e.budget,
+      context: e.context,
+    }
+  }
 
   // Mirror with a dedicated model. v2.0.26 `session.generate` has NO model
   // field, so the only accurate path is a CHILD session created with that
@@ -1255,7 +1322,8 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     if (isMirrorRunning(id)) return { ok: false, state: "running", note: "mirror already running for this session" }
     const mh = mirrorHostOf(host)
     if (!mh) return { ok: false, state: "failed", note: "host session.generate/context unavailable on this host" }
-    const modelRef = typeof cfg.mirror?.model === "string" ? cfg.mirror.model.trim() : ""
+    const eff = effectiveCfg(id)
+    const modelRef = typeof eff.mirror?.model === "string" ? eff.mirror.model.trim() : ""
     const hostSession = (host as { session?: Record<string, unknown> } | null)?.session
     const routed = modelRef && hostSession
       ? {
@@ -1274,31 +1342,103 @@ async function buildNightmare(host: unknown, instanceDir: string) {
           },
         }
       : mh
-    const res = await runMirrorNow(routed, { hard: cfg.budget.hard, mirrorTarget: mirrorCfg.defaultTarget }, id)
+    const res = await runMirrorNow(routed, { hard: eff.budget.hard, mirrorTarget: effectiveMirrorTarget(id) }, id)
     return { ok: res.ok, state: res.state, note: res.note }
   }
 
   // RPC handlers: the only writer path for TUI-driven changes. Every handler
   // resolves (envelope with ok:false on error) — never throws into the host.
-  const statusSnapshotFor = (sid: string, models?: ModelsScan | null): unknown =>
-    buildStatusSnapshot({
+  const statusSnapshotFor = (sid: string, models?: ModelsScan | null): unknown => {
+    const eff = effectiveCfg(sid)
+    return buildStatusSnapshot({
       sessionID: sid,
-      soft: cfg.budget.soft,
-      hard: cfg.budget.hard,
-      warnAt: cfg.context.warnAt,
-      forceAt: cfg.context.forceAt,
-      action: cfg.context.action,
+      soft: eff.budget.soft,
+      hard: eff.budget.hard,
+      warnAt: eff.context.warnAt,
+      forceAt: eff.context.forceAt,
+      action: eff.context.action,
       disabled: isSessionDisabled(sid),
       models: models?.rows,
       modelsSource: models && models.ok ? "host" : "none",
       modelsAt: models?.at ?? null,
     })
+  }
 
   const rpcHandlers = {
-    "settings.get": async (): Promise<unknown> => ({ ok: true, snapshot: liveSettingsSnapshot() }),
+    "settings.get": async (input: unknown): Promise<unknown> => {
+      const rec = isRecord(input) ? input : {}
+      const scope = rec.scope === "global" ? "global" : "session"
+      const sid = typeof rec.sessionID === "string" && rec.sessionID ? rec.sessionID : "default"
+      return {
+        ok: true,
+        scope,
+        ...(scope === "session" ? { sessionID: sid } : {}),
+        snapshot: liveSettingsSnapshot(sid, scope),
+      }
+    },
     "settings.set": async (input: unknown): Promise<unknown> => {
-      const v = validateSettingsPatch(input, cfg.context)
+      const rec = isRecord(input) ? input : {}
+      const scope = rec.scope === "global" ? "global" : "session"
+      const sid = typeof rec.sessionID === "string" && rec.sessionID ? rec.sessionID : "default"
+      const base = scope === "global" ? cfg : effectiveCfg(sid)
+      const v = validateSettingsPatch(input, base.context)
       const applied: string[] = []
+      if (scope === "session") {
+        // Session-only overlay: apply to this conversation, never to cfg and
+        // never to the config file, so new sessions keep the global defaults.
+        const prev = sessionSettings.get(sid) ?? {}
+        const next: SessionSettings = { ...prev }
+        if (v.permissionsMode) {
+          next.permissionsMode = v.permissionsMode
+          applied.push("permissionsMode")
+        }
+        if (v.refineAfterAccept !== undefined) {
+          next.refineAfterAccept = v.refineAfterAccept
+          applied.push("refineAfterAccept")
+        }
+        if (v.mirrorTarget) {
+          next.mirrorTarget = v.mirrorTarget
+          applied.push("mirrorTarget")
+        }
+        if (v.mirrorModel !== undefined) {
+          next.mirrorModel = v.mirrorModel
+          applied.push("mirrorModel")
+        }
+        if (v.orchestratorPersona !== undefined) {
+          next.orchestratorPersona = v.orchestratorPersona
+          applied.push("orchestratorPersona")
+        }
+        if (v.subagentConcurrency !== undefined) {
+          next.subagentConcurrency = v.subagentConcurrency
+          applied.push("subagentConcurrency")
+        }
+        if (v.disabledTools !== undefined) {
+          next.disabledTools = v.disabledTools
+          applied.push("disabledTools")
+        }
+        if (v.budgetSoft || v.budgetHard) {
+          next.budget = clampDualBudget(v.budgetSoft ?? base.budget.soft, v.budgetHard ?? base.budget.hard)
+          applied.push("budget")
+        }
+        if (v.context) {
+          next.context = v.context
+          applied.push("context")
+        }
+        if (applied.length > 0) rememberSessionSettings(sid, next)
+        return {
+          ok: true,
+          scope: "session",
+          sessionID: sid,
+          applied,
+          rejected: v.rejected,
+          persisted: false,
+          configPath: configFilePath(),
+          toolsRefreshed: [],
+          toolsMissing: [],
+          snapshot: liveSettingsSnapshot(sid, "session"),
+        }
+      }
+      // Global scope: the persisted default every new session inherits.
       if (v.permissionsMode) {
         cfg.permissions = { mode: v.permissionsMode }
         applied.push("permissionsMode")
@@ -1369,6 +1509,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       const tools = await refreshDynamicTools()
       return {
         ok: true,
+        scope: "global",
         applied,
         rejected: v.rejected,
         persisted,
@@ -1376,7 +1517,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         ...(persistError ? { persistError } : {}),
         toolsRefreshed: tools.refreshed,
         toolsMissing: tools.missing,
-        snapshot: liveSettingsSnapshot(),
+        snapshot: liveSettingsSnapshot(sid, "global"),
       }
     },
     "status.get": async (input: unknown): Promise<unknown> => {
@@ -1418,6 +1559,11 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     },
     "clock.set": async (input: unknown): Promise<unknown> => clockSet(input),
     "clock.clear": async (input: unknown): Promise<unknown> => clockClear(input),
+    "quota.get": async (input: unknown): Promise<unknown> => {
+      const rec = isRecord(input) ? input : {}
+      const report = await quotaTool.execute(rec)
+      return { ok: true, report }
+    },
     "mirror.trigger": async (input: unknown): Promise<unknown> => {
       const sid = isRecord(input) && typeof input.sessionID === "string" && input.sessionID ? input.sessionID : "default"
       return triggerMirror(sid)
@@ -1509,8 +1655,9 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     // tokens slot = dual-track SOFT used (reference); compacts = host/usage counter.
     nightmare_sidebar: createSidebarTool(
       cfg,
-      (sid) => checkSoft(cfg.budget.soft, sid).used,
+      (sid) => checkSoft(effectiveCfg(sid).budget.soft, sid).used,
       (sid) => getCompactCount(sid),
+      (sid) => effectiveCfg(sid),
     ),
     // ---- repoOps lane: branch / scoped file R/W / restricted CI (6 tools) ----
     nightmare_branch_list: {
@@ -1625,10 +1772,12 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     nightmare_assess: dynamicTools.nightmare_assess,
     nightmare_testflight: createTestflightTool((ctxDir) => dirOf(ctxDir)),
     nightmare_mirror: dynamicTools.nightmare_mirror,
+    // Read-only balance/quota from the quota plugin cache (no network/writes).
+    nightmare_quota: quotaTool,
     // ---- run 台账 lane: /run_nightmare 数据台账（start/accept/compare/resume/report 纯数据层，不调模型不起 agent）----
     nightmare_run: createRunNightmareTool({
       fork: (sid) => forkTodoSession(cfg, sid), // 复用既有 todo/usage/配置快照
-      probe: (sid) => dualProbeVerdict(cfg, sid), // 复用既有 dualProbe（hard→stop 才阻断）
+      probe: (sid) => dualProbeVerdict(effectiveCfg(sid), sid), // 复用既有 dualProbe（hard→stop 才阻断）
       todos: (sid) => runTodoStateOf(sid), // accept/compare 的真实列表校验（缺失即 fail-closed）
       revision: (sid) => defaultTodoStore.revision(sid), // 仅 lineage 守卫
       getRun: (sid) => runBySession.get(sid) ?? null, // run 省略时回退会话台账（compare/report/resume）
@@ -1876,7 +2025,9 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       execute: async (a, ctx) => {
         // H-7: staged-only, no `git add -A`. No local budget check: the
         // before-gate already refuses hard-killed sessions (incl. commit).
-        if (isDisabled(cfg, "nightmare_commit")) throw new Error(disabledMessage("nightmare_commit"))
+        if (isDisabled(effectiveCfg(sidOf(ctx as { sessionID?: string })), "nightmare_commit")) {
+          throw new Error(disabledMessage("nightmare_commit"))
+        }
         const msg = strArg(a.message).trim()
         if (!msg) throw new Error("nightmare: empty commit message refused.")
         if (!COMMIT_MSG_RE.test(msg)) throw new Error("nightmare: commit message contains unsafe characters.")
@@ -1907,6 +2058,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         }
         // Per-session switch: everything except the denylist above is off.
         if (isSessionDisabled(sessionID)) return
+        const eff = effectiveCfg(sessionID)
         // Dual-track: killed sessions refused first (incl. commit).
         assertNotKilled(sessionID)
         // Host usage hydration BEFORE the gate (TTL + singleflight). The host
@@ -1918,27 +2070,27 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         } catch {
           /* unknown stays unknown */
         }
-        const hard = checkHard(cfg.budget.hard, sessionID)
+        const hard = checkHard(eff.budget.hard, sessionID)
         if (hard.exceeded) {
           throw new Error(hard.text)
         }
-        const soft = checkSoft(cfg.budget.soft, sessionID)
+        const soft = checkSoft(eff.budget.soft, sessionID)
         if (soft.exceeded) {
           console.warn(soft.text) // reference only — never throws
         }
-        if (toolName && isDisabled(cfg, toolName)) throw new Error(disabledMessage(toolName))
+        if (toolName && isDisabled(eff, toolName)) throw new Error(disabledMessage(toolName))
         // 1) Sandbox advisory (sandbox only; full = silent pass on ordinary
         // tools). Reference only — never throws; host sandbox stays authoritative.
-        if (toolName && cfg.permissions.mode !== "full" && !toolName.startsWith("nightmare_")) {
+        if (toolName && eff.permissions.mode !== "full" && !toolName.startsWith("nightmare_")) {
           console.warn(`nightmare: sandbox mode — external tool "${toolName}" passes with advisory review only (denylist still enforced; host sandbox remains authoritative).`)
         }
         // Context self-judgment near thresholds (ratio supplied by host when available)
         const ratio = Number(p.contextRatio ?? p.contextUsage ?? NaN)
         if (Number.isFinite(ratio)) {
-          const v = checkContext(cfg, ratio)
+          const v = checkContext(eff, ratio)
           if (v === "force") {
             try {
-              const note = await maybeCompact(host, cfg, sessionID)
+              const note = await maybeCompact(host, eff, sessionID)
               if (note.compacted) incCompact(sessionID) // success-only counting
               console.warn(note.text)
             } catch (e) { console.warn((e as Error).message) /* no incCompact on failure */ }
@@ -1968,7 +2120,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
           }
         }
         // Arm the sticky kill marker so the next before-gate refuses directly.
-        const hard = checkHard(cfg.budget.hard, sessionID)
+        const hard = checkHard(effectiveCfg(sessionID).budget.hard, sessionID)
         if (hard.exceeded) {
           console.warn(hard.text)
         }
@@ -2004,8 +2156,8 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     isSubagentSession: (sid: string) => subagentSessions.has(sid),
     markSubagentSession,
     isSessionDisabled,
-    orchestratorPersona: () => cfg.orchestratorPersona ?? "",
-    subagentConcurrency: () => cfg.subagentConcurrency,
+    orchestratorPersona: (sid: string) => effectiveCfg(sid || "default").orchestratorPersona ?? "",
+    subagentConcurrency: (sid: string) => effectiveCfg(sid || "default").subagentConcurrency,
     orchestratorAgent: () => (process.env.NIGHTMARE_ORCHESTRATOR_AGENT || "orchestrator").trim().toLowerCase(),
     beginAutoRun: (sid: string) => beginAutoRun(cfg, sid),
     takeAutoRunPrompt,
@@ -2042,8 +2194,8 @@ export interface SessionHookTarget {
   isSessionDisabled(sessionID: string): boolean
   takeAutoRunPrompt(sessionID: string): string | null
   orchestratorAgent(): string
-  orchestratorPersona(): string
-  subagentConcurrency(): number
+  orchestratorPersona(sessionID: string): string
+  subagentConcurrency(sessionID: string): number
 }
 
 /**
@@ -2094,7 +2246,7 @@ export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget)
         if (intake) system.push({ type: "text", text: intake })
         const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : ""
         if (!agent || agent !== built.orchestratorAgent()) return
-        const concurrency = built.subagentConcurrency()
+        const concurrency = built.subagentConcurrency(sid)
         system.push({
           type: "text",
           text:
@@ -2103,7 +2255,7 @@ export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget)
             `Queue the rest and start each new one when a running slot frees up. ` +
             `If the host or OMO enforces a lower background/subagent concurrency, obey the lower value (do not double-count).`,
         })
-        const text = built.orchestratorPersona().trim()
+        const text = built.orchestratorPersona(sid).trim()
         if (!text) return
         system.push({ type: "text", text })
       } catch {

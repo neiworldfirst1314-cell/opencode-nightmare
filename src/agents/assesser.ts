@@ -226,9 +226,12 @@ export interface AssesserToolDef {
  */
 export function createAssesserTool(
   probe: BudgetProbe,
-  config?: AssesserConfig,
+  config?: AssesserConfig | ((sessionID: string) => AssesserConfig),
 ): AssesserToolDef {
-  const cfg: AssesserConfig = { ...DEFAULT_ASSESSER_CONFIG, ...(config ?? {}) };
+  const resolveConfig = (sid: string): AssesserConfig =>
+    typeof config === "function"
+      ? { ...DEFAULT_ASSESSER_CONFIG, ...config(sid) }
+      : { ...DEFAULT_ASSESSER_CONFIG, ...(config ?? {}) };
   return {
     description: "验收：todolist 清空后触发；有不足预算足则返回 fix 任务，预算不足如实停止；无不足按 refineAfterAccept 决定 polish 或直接通过。",
     args: {
@@ -257,6 +260,7 @@ export function createAssesserTool(
       const findings = Array.isArray(a.findings) ? (a.findings as AssesserFinding[]) : [];
       const fixed = Array.isArray(a.fixed) ? (a.fixed as string[]) : [];
       const rounds = typeof a.fixRoundsUsed === "number" ? a.fixRoundsUsed : 0;
+      const cfg = resolveConfig(sid);
       return assess({ findings, fixed, config: cfg, budgetSufficient: isBudgetSufficientForAssess(probe, sid), fixRoundsUsed: rounds });
     },
   };

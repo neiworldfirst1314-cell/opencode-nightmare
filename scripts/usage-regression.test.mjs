@@ -522,8 +522,9 @@ async function main() {
   })
 
   // ---------------------------------------------------------------- persistence + invisible intake
-  await test("settings.set persists budget/context to the config file (survives reload)", async () => {
+  await test("settings.set with scope=global persists to the config file (survives reload)", async () => {
     const res = await built.rpcHandlers["settings.set"]({
+      scope: "global",
       budgetSoft: { limit: 1234, unit: "tokens" },
       budgetHard: { limit: 4321, unit: "tokens" },
       context: { warnAt: 0.55, forceAt: 0.85, action: "compact" },
@@ -531,6 +532,7 @@ async function main() {
       disabledTools: ["question", "bash"],
     })
     assert.equal(res.ok, true)
+    assert.equal(res.scope, "global")
     assert.equal(res.persisted, true)
     assert.ok(res.applied.includes("budget") && res.applied.includes("context"))
     assert.ok(res.applied.includes("subagentConcurrency"))
@@ -553,6 +555,32 @@ async function main() {
     assert.equal(reloaded.context.action, "compact")
     assert.equal(reloaded.subagentConcurrency, 3)
     assert.deepEqual(reloaded.disabledTools, ["question", "bash"])
+  })
+
+  await test("session settings are per-session and never persist to the config file", async () => {
+    const fileBefore = fs.readFileSync(configPath, "utf8")
+    const res = await built.rpcHandlers["settings.set"]({
+      scope: "session",
+      sessionID: "ses_a",
+      budgetHard: { limit: 9999, unit: "tokens" },
+      disabledTools: [],
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.scope, "session")
+    assert.equal(res.persisted, false)
+    assert.equal(res.configPath, configPath)
+
+    const sA = await built.rpcHandlers["settings.get"]({ sessionID: "ses_a", scope: "session" })
+    const sB = await built.rpcHandlers["settings.get"]({ sessionID: "ses_b", scope: "session" })
+    const glob = await built.rpcHandlers["settings.get"]({ scope: "global" })
+    assert.equal(sA.snapshot.budget.hard.limit, 9999)
+    assert.deepEqual(sA.snapshot.disabledTools, [])
+    // A different/new session still sees the global defaults.
+    assert.equal(sB.snapshot.budget.hard.limit, 4321)
+    assert.deepEqual(sB.snapshot.disabledTools, ["question", "bash"])
+    // Global snapshot ignores the session overlay.
+    assert.equal(glob.snapshot.budget.hard.limit, 4321)
+    assert.equal(fs.readFileSync(configPath, "utf8"), fileBefore)
   })
 
   await test("disabledTools: question is blocked by default and the list is user-editable", () => {

@@ -260,9 +260,12 @@ export interface MirrorToolDef {
 export function createMirrorTool(
   readDistill: MirrorDistillReader,
   applyResult: MirrorResultWriter,
-  config?: MirrorConfig,
+  config?: MirrorConfig | ((sessionID: string) => MirrorConfig),
 ): MirrorToolDef {
-  const cfg: MirrorConfig = { ...DEFAULT_MIRROR_CONFIG, ...(config ?? {}) };
+  const resolveConfig = (sid: string): MirrorConfig => ({
+    ...DEFAULT_MIRROR_CONFIG,
+    ...(typeof config === "function" ? config(sid) : config ?? {}),
+  });
   return {
     description:
       "画像总结：op=plan 返回 excerpts+当前画像的结构化总结任务（模型做压缩总结）；op=apply 将总结产出 {persona?, prefs?} 经 setPersona/mergePrefs 回写（超限抛错透出，不截断）。",
@@ -284,7 +287,9 @@ export function createMirrorTool(
         if (a.prefs !== undefined) result.prefs = a.prefs as Record<string, string>;
         return applyResult(sid, result);
       }
-      const target = cleanTarget(typeof a.target === "string" ? a.target : cfg.defaultTarget);
+      const target = cleanTarget(
+        typeof a.target === "string" ? a.target : resolveConfig(sid).defaultTarget,
+      );
       return buildMirrorTask(readDistill(sid), target);
     },
   };

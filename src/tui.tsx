@@ -22,7 +22,8 @@
 //   shown as the server's final value (never silently kept as the request).
 //   There is no durable overlay store: the previous overlay could display
 //   values the server never accepted, which is exactly what this rewrite
-//   removes. Settings live in the running server's memory; restart re-reads
+//   removes. Session settings are in-memory overrides for one session; global
+//   settings (/nightmare_settings_global) are persisted by the server to
 //   nightmare.config.json. The TUI never edits opencode.json.
 // - Honest labels: host cumulative usage (session.get / session.usage.updated)
 //   is the primary number (`host N tok · $cost`), including existing history
@@ -52,6 +53,7 @@ type PermissionMode = "sandbox" | "full"
 type BudgetUnit = "tokens" | "usd"
 type ContextAction = "ask" | "compact"
 type MirrorTarget = "persona" | "prefs" | "both"
+type SettingsScope = "session" | "global"
 type SettingKey =
   | "permissionsMode"
   | "refineAfterAccept"
@@ -84,8 +86,10 @@ interface SettingsCache {
   snapshot: SettingsSnapshot | null
   error: string
   at: number
+  /** Effective-settings owner: session id ("" = global scope). */
+  sid: string
+  scope: SettingsScope
 }
-
 interface TuiCache {
   sessions: Record<string, SessionCache>
   settings: SettingsCache
@@ -108,10 +112,11 @@ interface SettingsSetReply {
 interface RpcApi {
   statusGet: (sessionID: string) => Promise<unknown>
   /** Optional capabilities: absence is reported as unavailable, not faked. */
-  settingsGet: (() => Promise<unknown>) | null
+  settingsGet: ((input?: unknown) => Promise<unknown>) | null
   settingsSet: ((patch: Record<string, unknown>) => Promise<unknown>) | null
   sessionSet: ((sessionID: string, disabled: boolean) => Promise<unknown>) | null
   clockClear: ((sessionID: string) => Promise<unknown>) | null
+  quotaGet: ((input?: { provider?: string; json?: boolean }) => Promise<unknown>) | null
 }
 
 interface ThemeView {
@@ -132,7 +137,7 @@ const MODELS_SHOWN = 4
 function emptyCache(): TuiCache {
   return {
     sessions: {},
-    settings: { phase: "idle", snapshot: null, error: "", at: 0 },
+    settings: { phase: "idle", snapshot: null, error: "", at: 0, sid: "", scope: "session" },
   }
 }
 
@@ -148,7 +153,14 @@ const NIGHTMARE_RPC = {
   id: "opencode-nightmare",
   methods: {
     "settings.get": {
-      input: { type: "object", properties: {}, additionalProperties: false },
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          scope: { type: "string", enum: ["session", "global"] },
+        },
+        additionalProperties: false,
+      },
       output: { type: "object" },
     },
     "settings.set": {
@@ -186,6 +198,14 @@ const NIGHTMARE_RPC = {
       },
       output: { type: "object" },
     },
+    "quota.get": {
+      input: {
+        type: "object",
+        properties: { provider: { type: "string" }, json: { type: "boolean" } },
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
   },
   events: {},
 } as const satisfies Rpc.PortableDefinition
@@ -204,12 +224,13 @@ function rpcOf(context: Plugin.Context): RpcApi | null {
     const settingsSet = rpc["settings.set"]
     const sessionSet = rpc["session.set"]
     const clockClear = rpc["clock.clear"]
+    const quotaGet = rpc["quota.get"]
     return {
       statusGet: (sessionID: string) =>
         (statusGet as (input: unknown) => Promise<unknown>)({ sessionID }),
       settingsGet:
         typeof settingsGet === "function"
-          ? () => (settingsGet as (input?: unknown) => Promise<unknown>)({})
+          ? (input?: unknown) => (settingsGet as (input?: unknown) => Promise<unknown>)(input ?? {})
           : null,
       settingsSet:
         typeof settingsSet === "function"
@@ -225,6 +246,11 @@ function rpcOf(context: Plugin.Context): RpcApi | null {
         typeof clockClear === "function"
           ? (sessionID: string) =>
               (clockClear as (input: unknown) => Promise<unknown>)({ sessionID })
+          : null,
+      quotaGet:
+        typeof quotaGet === "function"
+          ? (input?: { provider?: string; json?: boolean }) =>
+              (quotaGet as (input?: unknown) => Promise<unknown>)(input ?? {})
           : null,
     }
   } catch {
@@ -912,11 +938,11 @@ interface Runtime {
   context: Plugin.Context
   cache: TuiCache
   status: (sessionID: string, force: boolean) => Promise<StatusSnapshot | null>
-  settings: (force: boolean) => Promise<SettingsSnapshot | null>
+  settings: (force: boolean, sessionID?: string, scope?: SettingsScope) => Promise<SettingsSnapshot | null>
   settingsSnapshot: () => SettingsSnapshot | null
   settingsError: () => string
   statusError: (sessionID: string) => string
-  storeSettings: (snapshot: SettingsSnapshot) => void
+  storeSettings: (snapshot: SettingsSnapshot, sessionID?: string) => void
   /** Patch only the server-confirmed per-session switch (no fake full re-read). */
   storeSessionDisabled: (sessionID: string, disabled: boolean) => void
   rpc: () => RpcApi | null
@@ -931,7 +957,7 @@ function createRuntime(
   setCache: (mutation: (draft: TuiCache) => void) => void,
 ): Runtime {
   const statusInflight = new Map<string, Promise<StatusSnapshot | null>>()
-  let settingsInflight: Promise<SettingsSnapshot | null> | null = null
+  const settingsInflight = new Map<string, Promise<SettingsSnapshot | null>>()
   let disposed = false
 
   const writeSession = (sessionID: string, value: SessionCache): void => {
@@ -1056,57 +1082,77 @@ function createRuntime(
     return run
   }
 
-  const loadSettings = (force: boolean): Promise<SettingsSnapshot | null> => {
-    if (settingsInflight) return settingsInflight
+  /** Session id from the router (undefined when no session route is active). */
+  const currentSessionID = (): string | undefined => {
+    try {
+      const route = context.ui.router.current()
+      if (route.type === "session") return route.sessionID
+    } catch {
+      /* router unavailable */
+    }
+    return undefined
+  }
+
+  const loadSettings = (
+    force: boolean,
+    sessionID?: string,
+    scope: SettingsScope = "session",
+  ): Promise<SettingsSnapshot | null> => {
+    const sid = scope === "global" ? "" : String(sessionID ?? currentSessionID() ?? "default")
+    const key = `${scope}:${sid}`
+    const inflight = settingsInflight.get(key)
+    if (inflight) return inflight
     const current = cache.settings
     if (
       !force &&
       current.phase === "ready" &&
+      current.sid === sid &&
+      current.scope === scope &&
       current.at > 0 &&
       Date.now() - current.at < SETTINGS_FRESH_MS
     ) {
       return Promise.resolve(current.snapshot)
     }
-    if (!current.snapshot) {
-      writeSettings({ phase: "loading", snapshot: null, error: "", at: current.at })
+    // Global scope never overwrites the sidebar cache: the sidebar shows the
+    // current session's effective settings, not the persisted defaults.
+    if (scope === "session" && (!current.snapshot || current.sid !== sid)) {
+      writeSettings({ phase: "loading", snapshot: null, error: "", at: current.at, sid, scope })
     }
     const run = (async (): Promise<SettingsSnapshot | null> => {
-      const rpc = rpcOf(context)
-      if (!rpc || !rpc.settingsGet) {
-        writeSettings({
-          phase: "error",
-          snapshot: cache.settings.snapshot,
-          error: rpc ? "settings RPC unavailable on this server" : "server RPC unavailable (client.rpc missing)",
-          at: Date.now(),
-        })
-        return null
-      }
-      try {
-        const reply = parseSettingsReply(await rpc.settingsGet())
-        if (!reply.ok) {
+      const fail = (error: string): null => {
+        if (scope === "session") {
           writeSettings({
             phase: "error",
             snapshot: cache.settings.snapshot,
-            error: reply.error,
+            error,
             at: Date.now(),
+            sid,
+            scope,
           })
-          return null
         }
-        writeSettings({ phase: "ready", snapshot: reply.snapshot, error: "", at: Date.now() })
-        return reply.snapshot
-      } catch (err) {
-        writeSettings({
-          phase: "error",
-          snapshot: cache.settings.snapshot,
-          error: errorText(err),
-          at: Date.now(),
-        })
         return null
       }
+      const rpc = rpcOf(context)
+      if (!rpc || !rpc.settingsGet) {
+        return fail(rpc ? "settings RPC unavailable on this server" : "server RPC unavailable (client.rpc missing)")
+      }
+      try {
+        const input = scope === "global"
+          ? { scope: "global" }
+          : { scope: "session", sessionID: sid || undefined }
+        const reply = parseSettingsReply(await rpc.settingsGet(input))
+        if (!reply.ok) return fail(reply.error)
+        if (scope === "session") {
+          writeSettings({ phase: "ready", snapshot: reply.snapshot, error: "", at: Date.now(), sid, scope })
+        }
+        return reply.snapshot
+      } catch (err) {
+        return fail(errorText(err))
+      }
     })()
-    settingsInflight = run
+    settingsInflight.set(key, run)
     void run.finally(() => {
-      if (settingsInflight === run) settingsInflight = null
+      if (settingsInflight.get(key) === run) settingsInflight.delete(key)
     })
     return run
   }
@@ -1118,12 +1164,13 @@ function createRuntime(
     settings: loadSettings,
     settingsSnapshot: () => {
       const s = cache.settings
-      return s.phase === "ready" ? s.snapshot : null
+      return s.phase === "ready" && s.scope === "session" ? s.snapshot : null
     },
     settingsError: () => cache.settings.error,
     statusError: (sessionID: string) => cache.sessions[String(sessionID ?? "")]?.error ?? "",
-    storeSettings: (snapshot: SettingsSnapshot) => {
-      writeSettings({ phase: "ready", snapshot, error: "", at: Date.now() })
+    storeSettings: (snapshot: SettingsSnapshot, sessionID?: string) => {
+      const sid = String(sessionID ?? cache.settings.sid ?? "")
+      writeSettings({ phase: "ready", snapshot, error: "", at: Date.now(), sid, scope: "session" })
     },
     storeSessionDisabled: (sessionID: string, disabled: boolean) => {
       const sid = String(sessionID ?? "")
@@ -1144,19 +1191,11 @@ function createRuntime(
         return false
       }
     },
-    currentSessionID: () => {
-      try {
-        const route = context.ui.router.current()
-        if (route.type === "session") return route.sessionID
-      } catch {
-        /* router unavailable */
-      }
-      return undefined
-    },
+    currentSessionID,
     dispose: () => {
       disposed = true
       statusInflight.clear()
-      settingsInflight = null
+      settingsInflight.clear()
     },
   }
 }
@@ -1249,25 +1288,31 @@ async function applySetting(
   patch: Record<string, unknown>,
   key: SettingKey,
   sessionID: string | undefined,
+  scope: SettingsScope = "session",
 ): Promise<boolean> {
   const rpc = runtime.rpc()
   if (!rpc || !rpc.settingsSet) {
     toast(runtime, "not applied — settings RPC unavailable; nothing was changed", "error")
     return false
   }
+  const payload = {
+    ...patch,
+    scope,
+    ...(scope === "session" && sessionID ? { sessionID } : {}),
+  }
   let raw: unknown
   try {
-    raw = await rpc.settingsSet(patch)
+    raw = await rpc.settingsSet(payload)
   } catch (err) {
     toast(runtime, `not confirmed — RPC error: ${clip(errorText(err), 100)} (refreshing server state)`, "error")
-    await runtime.settings(true)
+    await runtime.settings(true, sessionID, scope)
     return false
   }
 
   const reply = parseSettingsSetReply(raw)
   if (!reply.ok) {
     toast(runtime, `not applied — ${reply.error}`, "error")
-    await runtime.settings(true)
+    await runtime.settings(true, sessionID, scope)
     return false
   }
 
@@ -1283,16 +1328,16 @@ async function applySetting(
   })
   if (rejectedRequested.length > 0) {
     toast(runtime, `not applied — ${clip(reply.rejected.join("; "), 120)}`, "warning")
-    await runtime.settings(true)
+    await runtime.settings(true, sessionID, scope)
     return false
   }
 
   let final = reply.snapshot
-  if (final) runtime.storeSettings(final)
+  if (final && scope === "session") runtime.storeSettings(final, sessionID)
   if (!final) {
     // The server said "applied" but returned no snapshot. Re-read instead of
     // claiming a value we have not seen.
-    final = await runtime.settings(true)
+    final = await runtime.settings(true, sessionID, scope)
   }
   if (!final) {
     toast(runtime, "server replied without a readable snapshot — verify with refresh", "warning")
@@ -1308,20 +1353,30 @@ async function applySetting(
   if (!appliedConfirmed && (mismatched.length > 0 || needsExplicitApplied)) {
     const rejected = reply.rejected.length > 0 ? ` (rejected: ${clip(reply.rejected.join("; "), 80)})` : ""
     toast(runtime, `not confirmed by server: ${requested.join(", ")}${rejected}`, "warning")
-    await runtime.settings(true)
+    await runtime.settings(true, sessionID, scope)
     return false
   }
+
+  // Global changes may alter this session's effective values (unless the
+  // session has its own override), so refresh the sidebar cache too.
+  if (scope === "global") await runtime.settings(true, sessionID, "session")
 
   const toolsNote =
     reply.toolsMissing.length > 0
       ? ` · server tool refresh missing: ${clip(reply.toolsMissing.join(", "), 70)} (restart may be needed)`
       : ""
   const prefix =
-    mismatched.length > 0
-      ? "server applied with clamp"
-      : !appliedConfirmed
-        ? "server snapshot confirmed"
-        : "server applied"
+    scope === "global"
+      ? mismatched.length > 0
+        ? "global default applied with clamp"
+        : !appliedConfirmed
+          ? "global snapshot confirmed"
+          : "global default saved (new sessions)"
+      : mismatched.length > 0
+        ? "server applied with clamp"
+        : !appliedConfirmed
+          ? "server snapshot confirmed"
+          : "session applied"
   toast(
     runtime,
     `${describeSetting(final, key)} — ${prefix}${toolsNote}`,
@@ -1382,8 +1437,9 @@ async function editSetting(
   runtime: Runtime,
   key: SettingKey,
   sessionID: string | undefined,
+  scope: SettingsScope = "session",
 ): Promise<void> {
-  const cfg = await runtime.settings(true)
+  const cfg = await runtime.settings(true, sessionID, scope)
   if (!cfg) {
     await showSettingsUnavailable(runtime)
     return
@@ -1417,7 +1473,7 @@ async function editSetting(
         })
         if (proceed !== true) return
       }
-      await applySetting(runtime, { permissionsMode: value }, "permissionsMode", sessionID)
+      await applySetting(runtime, { permissionsMode: value }, "permissionsMode", sessionID, scope)
     }
     return
   }
@@ -1445,6 +1501,7 @@ async function editSetting(
         { refineAfterAccept: value },
         "refineAfterAccept",
         sessionID,
+        scope,
       )
     }
     return
@@ -1461,7 +1518,7 @@ async function editSetting(
       current: cfg.mirrorTarget,
     })
     if (value === "persona" || value === "prefs" || value === "both") {
-      await applySetting(runtime, { mirrorTarget: value }, "mirrorTarget", sessionID)
+      await applySetting(runtime, { mirrorTarget: value }, "mirrorTarget", sessionID, scope)
     }
     return
   }
@@ -1475,7 +1532,7 @@ async function editSetting(
     // Empty input is a real value here: the server clears it back to inherit.
     // No local validation copy — an invalid ref is rejected by the server and
     // its reason is shown by applySetting (never reported as applied).
-    await applySetting(runtime, { mirrorModel: String(raw).trim() }, "mirrorModel", sessionID)
+    await applySetting(runtime, { mirrorModel: String(raw).trim() }, "mirrorModel", sessionID, scope)
     return
   }
 
@@ -1489,7 +1546,7 @@ async function editSetting(
       value: "",
     })
     if (raw === undefined) return
-    await applySetting(runtime, { orchestratorPersona: String(raw) }, "orchestratorPersona", sessionID)
+    await applySetting(runtime, { orchestratorPersona: String(raw) }, "orchestratorPersona", sessionID, scope)
     return
   }
 
@@ -1500,7 +1557,7 @@ async function editSetting(
       cfg.subagentConcurrency,
     )
     if (n === null) return
-    await applySetting(runtime, { subagentConcurrency: n }, "subagentConcurrency", sessionID)
+    await applySetting(runtime, { subagentConcurrency: n }, "subagentConcurrency", sessionID, scope)
     return
   }
 
@@ -1514,7 +1571,7 @@ async function editSetting(
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean)
-    await applySetting(runtime, { disabledTools: list }, "disabledTools", sessionID)
+    await applySetting(runtime, { disabledTools: list }, "disabledTools", sessionID, scope)
     return
   }
 
@@ -1565,7 +1622,7 @@ async function editSetting(
       }
     }
     const patch = { [key]: { limit, unit } }
-    await applySetting(runtime, patch, key, sessionID)
+    await applySetting(runtime, patch, key, sessionID, scope)
     return
   }
 
@@ -1600,15 +1657,17 @@ async function editSetting(
       current: cfg.context.action,
     })
     if (action !== "ask" && action !== "compact") return
-    await applySetting(runtime, { context: { warnAt, forceAt, action } }, "context", sessionID)
+    await applySetting(runtime, { context: { warnAt, forceAt, action } }, "context", sessionID, scope)
   }
 }
 
 function aboutMessage(): string {
   return (
     "Nightmare TUI — configuration and security\n\n" +
-    "• Settings are sent to the server RPC (opencode-nightmare) and only update this running server's in-memory config. " +
-    "Restart re-reads nightmare.config.json; the TUI never writes opencode.json or nightmare.config.json.\n" +
+    "• Two scopes. Session settings apply to the current conversation only (in-memory, not persisted). " +
+    "Global settings (opened by /nightmare_settings_global) are the persisted defaults every NEW session inherits; " +
+    "a session without its own override also follows global changes immediately.\n" +
+    "• Session edits never write nightmare.config.json. Global edits persist there; restart reloads them. The TUI never writes opencode.json.\n" +
     "• Editable here: permissions.mode, refineAfterAccept, mirror target, mirror model, orchestrator persona, subagent concurrency, blocked tools, budget soft/hard, context thresholds/action. " +
     "Other keys (autoCommit, repo limits, profileAutoCollect, testflight) stay in nightmare.config.json and are not changed by the TUI.\n" +
     "• mirror model is \"providerID/modelID\" used only by Mirror; empty inherits the session model. " +
@@ -1624,19 +1683,28 @@ function aboutMessage(): string {
   )
 }
 
-async function openSettingsDialog(runtime: Runtime, sessionID?: string): Promise<void> {
-  const cfg = await runtime.settings(true)
-  if (!cfg) {
+async function openSettingsDialog(
+  runtime: Runtime,
+  sessionID?: string,
+  scope: SettingsScope = "session",
+): Promise<void> {
+  const sid = sessionID ?? runtime.currentSessionID()
+  if (scope === "session" && !sid) {
+    toast(runtime, "no active session — open a session to edit its settings", "info")
+    return
+  }
+  let current = await runtime.settings(true, sid, scope)
+  if (!current) {
     await showSettingsUnavailable(runtime)
     return
   }
   const dialog = runtime.context.ui.dialog
-  const sid = sessionID ?? runtime.currentSessionID()
   for (;;) {
-    const current = runtime.settingsSnapshot()
-    if (!current) return
     const area = await dialog.select<string>({
-      title: "Nightmare · live server settings (in-memory; restart re-reads config)",
+      title:
+        scope === "global"
+          ? "Nightmare · GLOBAL defaults (persisted; new sessions inherit)"
+          : "Nightmare · session settings (this conversation only; new sessions keep global)",
       options: [
         {
           title: `Permissions · ${current.permissionsMode}`,
@@ -1719,10 +1787,13 @@ async function openSettingsDialog(runtime: Runtime, sessionID?: string): Promise
     }
     if (area === "refresh") {
       await refreshCurrent(runtime, sid)
+      current = await runtime.settings(true, sid, scope)
+      if (!current) return
       continue
     }
-    await editSetting(runtime, area as SettingKey, sid)
-    if (!runtime.settingsSnapshot()) return
+    await editSetting(runtime, area as SettingKey, sid, scope)
+    current = await runtime.settings(true, sid, scope)
+    if (!current) return
   }
 }
 
@@ -1731,7 +1802,7 @@ async function openSettingsDialog(runtime: Runtime, sessionID?: string): Promise
 async function refreshCurrent(runtime: Runtime, sessionID: string | undefined): Promise<boolean> {
   const sid = sessionID ?? runtime.currentSessionID()
   const statusPromise = sid ? runtime.status(sid, true) : Promise.resolve(null)
-  const [status, settings] = await Promise.all([statusPromise, runtime.settings(true)])
+  const [status, settings] = await Promise.all([statusPromise, runtime.settings(true, sid)])
   const ok = (!sid || status !== null) && settings !== null
   if (ok) {
     toast(runtime, sid ? "server snapshot refreshed" : "server settings refreshed", "success")
@@ -1860,7 +1931,7 @@ async function openStatusDialog(runtime: Runtime): Promise<void> {
     toast(runtime, "no active session — open a session to read Nightmare status", "info")
     return
   }
-  const [fetched] = await Promise.all([runtime.status(sid, true), runtime.settings(true)])
+  const [fetched] = await Promise.all([runtime.status(sid, true), runtime.settings(true, sid)])
   const snapshot = fetched ?? runtime.cache.sessions[sid]?.snapshot ?? null
   try {
     await runtime.context.ui.dialog.alert({
@@ -2002,8 +2073,8 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
   const [width, setWidth] = createSignal(0)
   let root: BoxRenderable | undefined
 
-  // Mount / session-change fetch. Settings are global; load once per TUI
-  // sidebar mount (or retry through the explicit refresh / server.connected).
+  // Mount / session-change fetch. Settings are session-effective; load on
+  // mount and refetch whenever the routed session changes.
   // onMount (not an idle check) also refreshes after a plugin hot reload,
   // because storage.memory survives generations with its old snapshot.
   onMount(() => {
@@ -2011,7 +2082,12 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
   })
   createEffect(() => {
     const sid = props.sessionID
-    if (sid) void props.runtime.status(sid, true)
+    if (sid) {
+      void props.runtime.status(sid, true)
+      // Settings are session-effective now: switching sessions must refetch,
+      // otherwise the sidebar would show another session's overrides.
+      void props.runtime.settings(true, sid)
+    }
   })
 
   const compact = (): boolean => {
@@ -2480,17 +2556,64 @@ export default Plugin.define({
       commands: [
         {
           id: "nightmare.settings",
-          title: "Nightmare: settings (live server via RPC)",
+          title: "Nightmare: session settings (this conversation only)",
           description:
-            "Edit server-applied permissions/budget/context/mirror-target/refine settings. Every change is confirmed against the server snapshot; no local overlay is written.",
+            "Edit effective settings for the CURRENT session only. Session edits are in-memory and never change the persisted global defaults or new sessions.",
           group: "nightmare",
           palette: true,
           slash: { name: "nightmare-settings" },
           run: async () => {
             try {
-              await openSettingsDialog(runtime)
+              await openSettingsDialog(runtime, undefined, "session")
             } catch {
               /* host dialog unavailable — sidebar still shows RPC state */
+            }
+          },
+        },
+        {
+          id: "nightmare.settings.global",
+          title: "Nightmare: GLOBAL settings (persisted defaults for new sessions)",
+          description:
+            "Edit the persisted global defaults. New sessions inherit them; the current session follows them unless it has its own session override.",
+          group: "nightmare",
+          palette: true,
+          slash: { name: "nightmare_settings_global", aliases: ["nightmare-settings-global"] },
+          run: async () => {
+            try {
+              await openSettingsDialog(runtime, undefined, "global")
+            } catch {
+              /* host dialog unavailable */
+            }
+          },
+        },
+        {
+          id: "nightmare.quota",
+          title: "Nightmare: quota / balance (read-only cache)",
+          description:
+            "Show provider balance/quota from the @slkiser/opencode-quota on-disk cache. No network, no writes; true cache age is shown.",
+          group: "nightmare",
+          palette: true,
+          slash: { name: "nightmare_quota" },
+          run: async () => {
+            const rpc = runtime.rpc()
+            if (!rpc || !rpc.quotaGet) {
+              toast(runtime, "quota report unavailable — server RPC has no quota.get", "error")
+              return
+            }
+            try {
+              const raw = await rpc.quotaGet({})
+              const report =
+                isRecord(raw) && typeof raw.report === "string"
+                  ? raw.report
+                  : isRecord(raw) && raw.ok === false
+                    ? rpcFailure(raw)
+                    : "no readable quota report returned by the server"
+              await runtime.context.ui.dialog.alert({
+                title: "Nightmare · quota / balance (read-only)",
+                message: report,
+              })
+            } catch (err) {
+              toast(runtime, `quota report failed: ${clip(errorText(err), 100)}`, "error")
             }
           },
         },
@@ -2544,6 +2667,23 @@ export default Plugin.define({
           group: "nightmare",
           palette: true,
           slash: { name: "nightmare-off" },
+          run: async () => {
+            const sid = runtime.currentSessionID()
+            if (!sid) {
+              toast(runtime, "no active session — open a session first", "info")
+              return
+            }
+            await applyPluginSwitch(runtime, sid, true)
+          },
+        },
+        {
+          id: "nightmare.plugin.stop",
+          title: "Nightmare: stop for this session (/nightmare_stop)",
+          description:
+            "Stop all nightmare behaviour for the current session: budget/context gates, Mirror, auto-run, and other nightmare_* tools. The destructive-command denylist stays enforced. Re-enable with /nightmare-on.",
+          group: "nightmare",
+          palette: true,
+          slash: { name: "nightmare_stop", aliases: ["nightmare-stop"] },
           run: async () => {
             const sid = runtime.currentSessionID()
             if (!sid) {

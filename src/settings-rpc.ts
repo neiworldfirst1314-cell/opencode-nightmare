@@ -55,6 +55,9 @@ const trackSchema = {
 const settingsPatchSchema = {
   type: "object",
   properties: {
+    /** "session" (default) = this conversation only; "global" = persisted defaults. */
+    scope: { type: "string", enum: ["session", "global"] },
+    sessionID: { type: "string" },
     permissionsMode: { type: "string", enum: ["sandbox", "full"] },
     refineAfterAccept: { type: "boolean" },
     mirrorTarget: { type: "string", enum: ["persona", "prefs", "both"] },
@@ -107,12 +110,27 @@ const sessionToggleSchema = {
 export const NIGHTMARE_RPC = {
   id: NIGHTMARE_RPC_ID,
   methods: {
-    "settings.get": { input: { type: "object", properties: {}, additionalProperties: false }, output: anyObjectSchema },
+    "settings.get": {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" }, scope: { type: "string", enum: ["session", "global"] } },
+        additionalProperties: false,
+      },
+      output: anyObjectSchema,
+    },
     "settings.set": { input: settingsPatchSchema, output: anyObjectSchema },
     "status.get": { input: sessionOnlySchema, output: anyObjectSchema },
     "session.set": { input: sessionToggleSchema, output: anyObjectSchema },
     "clock.set": { input: clockSetSchema, output: anyObjectSchema },
     "clock.clear": { input: sessionOnlySchema, output: anyObjectSchema },
+    "quota.get": {
+      input: {
+        type: "object",
+        properties: { provider: { type: "string" }, json: { type: "boolean" } },
+        additionalProperties: false,
+      },
+      output: anyObjectSchema,
+    },
     "mirror.trigger": { input: sessionOnlySchema, output: anyObjectSchema },
   },
   events: {},

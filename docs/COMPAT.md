@@ -99,16 +99,18 @@ nightmare_assess / nightmare_testflight（本插件 tools 表注册的工具）
   用于按模型统计；`session.create({ parentID, model })` 是 v2 唯一可指定模型的路径
   （Mirror 专用模型会因此产生一个嵌套子会话）。
 - 数据/确认语义：server RPC `status.get` / `settings.get` / `settings.set` /
-  `session.set` / `clock.clear`。
+  `session.set` / `clock.clear` / `quota.get`。
   侧栏无本地默认值；budget/usage/context/clock/todo/mirror/disabled 都来自 `status.get`。
   设置必须由服务器返回 `applied` 且返回/重读快照确认后才报告成功；服务器把两条 budget
   合并报告为 `applied: ["budget"]`（TUI 已适配）；clamp 显示服务器最终值；RPC 缺失、
   方法缺失、快照不可读一律显示 `unavailable`，不假装成功。`session.set` 同理：
   只有回包 `disabled` 与请求严格一致才翻转侧栏开关。
-- 持久性：`settings.set` 在改内存后，把**本次变更子集**合并写入 `NIGHTMARE_CONFIG`
-  （未设则 `<cwd>/nightmare.config.json`），保留未知键；重连/重启由 `loadConfig` 读回，
-  不再回退出厂值。回包带 `persisted` / `configPath`（失败时 `persistError`，内存已生效但如实
-  报告未落盘）。TUI 仍不直接写 `opencode.json` 或配置文件。
+- 设置分层：`settings.get` 接受 `{sessionID, scope}`；`settings.set` 默认
+  `scope:"session"`，只覆盖当前会话（内存、不落盘），其他/新会话继续用全局值；
+  `scope:"global"` 才把**本次变更子集**写入 `NIGHTMARE_CONFIG`
+  （未设则 `<cwd>/nightmare.config.json`），保留未知键，重连/重启由 `loadConfig` 读回。
+  回包带 `scope` / `sessionID` / `persisted` / `configPath`（global 失败时 `persistError`，
+  内存已生效但如实报告未落盘）。TUI 仍不直接写 `opencode.json` 或配置文件。
 - Mirror：server-side 自动运行（`session.execution.succeeded` 后同会话 generate，见
   `docs/MIRROR.md §5`）；TUI 只展示状态与 target，**不触发、不生成、不解析、不回写**；
   失败/运行中按 warning 展示，不阻断主任务。
@@ -126,8 +128,11 @@ nightmare_assess / nightmare_testflight（本插件 tools 表注册的工具）
 - `nightmare_sidebar` **仍是** server 侧自定义只读工具，返回 settings/todo/tokens/compacts
   JSON 视图；它不是 TUI 原生侧栏、不挂载 TUI、不推送、不常驻（见 `docs/SIDEBAR.md`）。
   原生侧栏与 JSON 工具是两个独立能力，文档中不要再把“侧栏”只指 JSON 形状。
-- TUI slash（`context.keymap.layer`）：`/nightmare-settings`、`/nightmare-status`、
-  `/nightmare-about`；`nightmare.runflow` 仅命令面板、无 slash。
+- TUI slash（`context.keymap.layer`）：`/nightmare-settings`（本会话）、
+  `/nightmare_settings_global`（全局默认值，持久化）、`/nightmare_stop`（本会话停止）、
+  `/nightmare-status`、`/nightmare_quota`、`/nightmare-about`；`nightmare.runflow`
+  仅命令面板、无 slash。`/nightmare_settings_global` 的全局改动不影响已有会话的
+  session 覆盖值；`/nightmare_stop` 只调 `session.set`，不调模型、不写配置。
 - `/run_nightmare` **不是** TUI slash；canonical 定义仍是 Markdown
   `commands/run_nightmare.md`（frontmatter `description` + 正文接收提示，与
   `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt` 同语义）。server 插件 API（2.0.26）无 slash

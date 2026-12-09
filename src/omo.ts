@@ -58,6 +58,8 @@ export function createSidebarTool(
   cfg: NightmareConfig,
   readUsage: (sessionID: string) => number | Promise<number>,
   readCompacts: (sessionID: string) => number | Promise<number>,
+  /** Optional per-session effective config (session overrides); global cfg fallback. */
+  readConfig?: (sessionID: string) => NightmareConfig,
 ): {
   description: string
   args: { type: "object"; properties: Record<string, unknown> }
@@ -70,7 +72,7 @@ export function createSidebarTool(
       const sid = typeof a.sessionID === "string" && a.sessionID ? a.sessionID : "default"
       const used = await readUsage(sid)
       const compacts = await readCompacts(sid)
-      return getSidebarView(cfg, sid, used, compacts)
+      return getSidebarView(readConfig ? readConfig(sid) : cfg, sid, used, compacts)
     },
   }
 }
