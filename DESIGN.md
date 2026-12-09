@@ -15,7 +15,7 @@ opencode-nightmare/
   config.example.json   # 配置示例
   DESIGN.md / README.md
 ```
-- 加载：项目 `opencode.json` → `"plugins": ["file:///path/to/opencode-nightmare/src/index.ts"]`
+- 加载：项目 `opencode.json` → `"plugins": ["file:///path/to/opencode-nightmare/src"]`（必须指向含 index.ts 的目录）
   （opencode v2.0.26 现行键为 `plugins`；旧键 `plugin` 已 deprecated 但仍可用）。
   全局生效则加进 `~/.config/opencode/opencode.json` 的 `plugins` 数组
  （当前该数组仅有 omo slim 与 quota，未含 nightmare）；

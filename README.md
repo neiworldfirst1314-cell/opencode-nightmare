@@ -9,20 +9,20 @@
 # 2. 在项目 opencode.json 的 plugins 数组中注册（opencode v2.0.26 现行键为
 #    "plugins"；旧键 "plugin" 已 deprecated 但仍可用）：
 {
-  "plugins": ["file:///path/to/opencode-nightmare"]
+  "plugins": ["file:///path/to/opencode-nightmare/src"]
 }
 ```
 
 > 需要 opencode ≥ 2.4：插件用 `Plugin.define({ id, setup })` 注册（旧函数式写法在 2.4 不再被加载）。
-> `file://` 指向包根目录即可（包内 `exports` 已指向 `./src/index.ts`）；旧版 `file://.../src/index.ts`
-> 单文件写法在 2.4 会被整条跳过（必须是目录）。
+> `file://` 必须指向含 `index.ts` 的目录（即 `.../opencode-nightmare/src`）；v2.0.26 只在该目录下找
+> `server` 或 `index`，不解析包根 `exports`（配包根会报 entrypoint not found），直接配单文件会被警告跳过。
 
 > 不需要 `plugin.json`；不需要 oh-my-opencode-slim。
 >
 > 注册位置二选一（本机全局配置 `~/.config/opencode/opencode.json` 的
 > `plugins` 数组当前仅有 `oh-my-opencode-slim@3.0.5` 与
 > `@slkiser/opencode-quota@5.0.3`，**未含 nightmare**——如需全局生效，
-> 把上行 `file:///.../opencode-nightmare` 加进该数组；如仅本项目生效，
+> 把上行 `file:///.../opencode-nightmare/src` 加进该数组；如仅本项目生效，
 > 加进项目根 `opencode.json` 的 `plugins` 数组即可）。
 
 ## 配置

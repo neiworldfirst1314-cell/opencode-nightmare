@@ -63,7 +63,7 @@ tools["nightmare_sidebar"] = createSidebarTool(
 mkdir /tmp/omo-isolated && cd /tmp/omo-isolated
 cat > opencode.json <<'EOF'
 {
-  "plugins": ["file:///path/to/opencode-nightmare/src/index.ts"]
+  "plugins": ["file:///path/to/opencode-nightmare/src"]
 }
 EOF
 cp /path/to/opencode-nightmare/config.example.json ./nightmare.config.json
