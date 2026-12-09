@@ -81,3 +81,11 @@ repo: { maxFiles, maxBytes, maxDepth }
 - `setStatus` fail-closed（`done` 要 evidence，`skipped` 要 reason）；清空列表时经 `shouldTriggerAssess→assess→decideAfterAssess` 自动验收，
   fix 结论只记录（上限 2 轮），不自启新 agent。
 - `todo_fork/rollback` 接管线 fork：内存快照/恢复 todo+配置，usage 计数只增不减。
+
+## 8. 终端 slash 命令与侧栏说明
+- 终端无原生侧栏：`nightmare_sidebar` 是返回 JSON 的工具（settings/todo/tokens/compacts，
+  非 omo 右侧栏原生渲染）；桌面 GUI 另有 `gui-experimental` bundle（Solid，本插件不做）。
+- slash 命令走 markdown 文件（server 插件 API 无 slash 注册）：`commands/run_nightmare.md`
+  即 `/run_nightmare` 定义（与 `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt` 同语义）；
+  安装：`bash scripts/install-commands.sh`（默认全局 `~/.config/opencode/commands/`，
+  `--project` 则当前目录 `.opencode/commands/`），幂等可重跑。

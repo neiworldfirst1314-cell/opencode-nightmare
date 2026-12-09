@@ -64,3 +64,18 @@ nightmare_assess / nightmare_testflight（本插件 tools 表注册的工具）
   最终权威仍是宿主 sandbox/permission 系统。本插件不承诺阻止一切破坏。
 - `browser` suite 需显式点名 + `testflight.browser.enabled=true`，绝不自动跑；
   缺 harness/用例时记 `skipped`（见 `agents/testflight.md`）。
+
+## 5. 终端 slash 命令与侧栏（本节增补）
+
+- 终端无原生侧栏：`nightmare_sidebar` 是返回 JSON 的工具（settings/todo/tokens/compacts），
+  不是 omo 右侧栏原生渲染，不挂载 TUI、不推送、不常驻；桌面 GUI 另有 `gui-experimental`
+  bundle（Solid，本插件不做）。
+- server 插件 API（`@opencode/plugin 2.4.6` 实包已核对）无 slash 注册、无终端侧栏 API；
+  终端自定义命令的标准机制是 markdown 文件：本仓 `commands/run_nightmare.md`
+  （frontmatter 含 `description`）即 `/run_nightmare` 定义，正文接收提示与
+  `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt` 同语义。
+- 安装（不装包、不起实例，幂等可重跑）：
+  `bash scripts/install-commands.sh`（默认全局 `~/.config/opencode/commands/`；
+  `--project` 则当前目录 `.opencode/commands/`）。
+  宿主发现只读核对：`ls -la ~/.config/opencode/commands/` /
+  `ls -la .opencode/commands/` 确认软链存在即可，不启动重进程。

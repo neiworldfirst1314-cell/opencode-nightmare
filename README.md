@@ -60,6 +60,22 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 - 权限示例：`"permissions": { "mode": "full" }` 下普通工具静默放行，但 `rm -rf /` 等 denylist 仍抛错 `nightmare: destructive command refused by denylist…`（`full` 绕不过；完整 13 项见 `docs/PERMISSIONS.md`）。
 - 兼容：opencode v2.0.26 + omo 3.0.5 实地核对结论与协作路径见 `docs/COMPAT.md`；`nightmare_sidebar` 为自定义只读 JSON 视图（非 omo 原生右栏渲染）。
 
+## 终端 slash 命令与侧栏说明
+
+- 终端无原生侧栏：`nightmare_sidebar` 是返回 JSON 的工具（settings/todo/tokens/compacts 四段，
+  供模型/人读 JSON，不挂载 TUI、不推送、不常驻）；桌面 GUI 另有 `gui-experimental` bundle
+  （Solid，本插件不做）。
+- 终端 slash 命令标准机制是 markdown 文件（server 插件 API 无 slash 注册，已按
+  `@opencode/plugin 2.4.6` 实包核对）：本仓 `commands/run_nightmare.md` 即 `/run_nightmare`
+  定义（frontmatter `description` + 正文接收提示，与 `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt` 同语义）。
+  安装（不装包、不起实例，幂等可重跑）：
+
+```bash
+bash scripts/install-commands.sh           # 默认全局 → ~/.config/opencode/commands/
+bash scripts/install-commands.sh --project # 项目级 → 当前目录 .opencode/commands/
+ls -la ~/.config/opencode/commands/        # 只读核对宿主发现（重进程不启动）
+```
+
 ## 验证
 
 ```bash
