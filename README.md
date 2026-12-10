@@ -165,6 +165,10 @@ ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（不启�
 - 侧栏数据只来自 server RPC：`status.get`（budget/usage/context/clock/todo/mirror/disabled）、
   `settings.get`（`{sessionID, scope}` 快照）、`settings.set`（`scope:"session"|"global"` 写入）、
   `session.set`（本会话插件开关）、`clock.clear`（清除 deadline）、`quota.get`（只读余额/配额缓存）。
+  `quota.get {json:true}` 返回结构化 `{ ok, state }`，侧栏渲染为 `QUOTA / BALANCE` 段：
+  每 provider 一行（主指标 + 真实缓存年龄，>6h 追加 `stale` 并转警告色），最多 3 行
+  （compact 2 行），超出折叠为 `+N more providers`；无缓存/空缓存/无字段分别显示
+  `missing · run /quota` / `empty · run /quota` / `no values`，**从不补零**；点击行打开完整文本报告。
   plugin 增量 usage 标 `est.`（compact 为 `~`），host 累计缺失显示 `host —`；没有本地
   默认值，不编造数字。长文本按布局截断；session id 只显示末 4 位；RPC 错误折叠并 redact
   明显凭证；不渲染 transcript、工具输出或完整路径。

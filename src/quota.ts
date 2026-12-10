@@ -523,6 +523,14 @@ export function formatQuotaReport(
   return lines.join("\n")
 }
 
+// ---------------------------------------------------------------- sidebar rows
+//
+// The compact right-rail rows live in a dependency-free module so the TUI
+// bundle can import them without pulling node:fs/os/path. Re-exported here so
+// the server lane and the regression suite have one entry point.
+export { QUOTA_SIDEBAR_MAX, quotaSidebarRows } from "./quota-rows.js"
+export type { QuotaSidebarRow } from "./quota-rows.js"
+
 // ---------------------------------------------------------------- tool factory
 
 /**

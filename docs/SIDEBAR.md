@@ -7,6 +7,11 @@
 > JSON 视图（settings/todo/tokens/compacts 四段，见 `omo.sidebar.json`）。
 > 它**不是** omo 右侧栏原生渲染，不挂载 omo TUI 侧栏、不推送、不常驻。
 > “侧栏”一词在本插件中仅指该 JSON 视图的数据形状。
+>
+> 注意区分：**终端里真正渲染的右侧栏**是 `src/tui.tsx`（`slot({append:"sidebar.content"})`），
+> 那里的 `QUOTA / BALANCE` 段读 `quota.get {json:true}` 并用 `src/quota-rows.ts` 的纯函数
+> 生成行；与本文件的 JSON 视图是两条独立路径，共用同一份 quota 数据但形状不同。
+> 详见 `docs/QUOTA.md` §6。
 
 ## 1. 四块内容
 

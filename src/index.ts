@@ -70,7 +70,7 @@ import {
 import type { SessionFork, RestorePlan, RunRecord, RunTodoState } from "./agents/pipeline.js"
 import { createClockTools } from "./clock.js"
 import { createSidebarTool } from "./omo.js"
-import { createQuotaTool } from "./quota.js"
+import { createQuotaTool, readQuotaState, redactQuotaText, resolveQuotaStateDir } from "./quota.js"
 import {
   listBranches,
   createBranch,
@@ -1669,6 +1669,19 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     },
     "quota.get": async (input: unknown): Promise<unknown> => {
       const rec = isRecord(input) ? input : {}
+      // `json:true` returns the structured summary so the TUI can build compact
+      // sidebar rows without re-parsing the human report text. Read-only.
+      if (rec.json === true) {
+        try {
+          const summary = readQuotaState(resolveQuotaStateDir())
+          return { ok: true, state: summary }
+        } catch (e) {
+          return {
+            ok: false,
+            error: redactQuotaText(e instanceof Error ? e.message : String(e)),
+          }
+        }
+      }
       const report = await quotaTool.execute(rec)
       return { ok: true, report }
     },

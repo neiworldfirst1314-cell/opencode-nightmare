@@ -63,4 +63,29 @@ node scripts/quota-regression.test.mjs
 
 测试覆盖：路径优先级、最新 timestamp 胜出、坏文件忽略、provider 过滤、
 percent/budget/balance 排序与格式、stale 真实年龄、空/缺失目录诚实提示、
-`json:true` 形状、缺失字段不补零、真实 v5 quantity/percent schema、脱敏。
+`json:true` 形状、缺失字段不补零、真实 v5 quantity/percent schema、脱敏、
+侧栏行（provider 上限、主指标优先级、stale 标记、`+N more` 折叠）。
+
+## 6. TUI 侧边栏（右侧栏 QUOTA 段）
+
+TUI 会在右侧栏渲染一个只读的 `QUOTA / BALANCE` 段，数据与文本报告同源：
+
+```
+QUOTA / BALANCE                    cache
+alpha                         $42.82 · 5m
+beta                    100% left · 7h · stale
+gamma                             no values
+```
+
+- 取数：TUI 调 `quota.get { json: true }`，server 返回结构化
+  `{ ok: true, state: { stateDir, exists, providers } }`（不再让 TUI 解析文本）。
+- 行构建：`quotaSidebarRows(summary, { max })` 在 `src/quota-rows.ts`，零依赖纯函数，
+  server（`src/quota.ts` re-export）和 TUI bundle 共用同一份实现。
+- 每个 provider 一行：主指标取优先级最高的可显示 entry（balance > budget > quota >
+  spend > usage > status），并附真实缓存年龄；超过 6h 追加 `stale` 并转为警告色。
+- 上限 3 行（compact 模式 2 行），超出折叠为 `+N more providers`。
+- 无缓存目录 → `missing · run /quota`；目录存在但无有效条目 → `empty · run /quota`；
+  provider 无任何可显示字段 → `no values`。**任何情况下都不补零**。
+- 点击任一行打开完整文本报告对话框（与 `/nightmare_quota` 同一份内容）。
+- 刷新时机：挂载时读一次 + `refresh` 行 / 点击 quota 行时强制重读。无常驻、无定时器。
+

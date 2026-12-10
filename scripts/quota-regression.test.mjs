@@ -37,25 +37,34 @@ const NOW = Date.now()
 function compile() {
   fs.rmSync(OUT, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   fs.mkdirSync(OUT, { recursive: true })
-  const source = fs.readFileSync(path.join(REPO, "src", "quota.ts"), "utf8")
-  const result = ts.transpileModule(source, {
-    fileName: "quota.ts",
-    reportDiagnostics: true,
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      esModuleInterop: true,
-    },
-  })
-  const diagnostics = result.diagnostics ?? []
-  if (diagnostics.length > 0) {
-    const text = diagnostics
-      .slice(0, 10)
-      .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"))
-      .join("\n")
-    throw new Error(`quota.ts transpile failed:\n${text}`)
+  // quota.ts re-exports src/quota-rows.ts at runtime (the TUI bundle shares it),
+  // so both must be emitted. package.json makes the .js copy ESM.
+  fs.writeFileSync(path.join(OUT, "package.json"), JSON.stringify({ type: "module" }))
+
+  const emit = (outName, srcName) => {
+    const source = fs.readFileSync(path.join(REPO, "src", srcName), "utf8")
+    const result = ts.transpileModule(source, {
+      fileName: srcName,
+      reportDiagnostics: true,
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        esModuleInterop: true,
+      },
+    })
+    const diagnostics = result.diagnostics ?? []
+    if (diagnostics.length > 0) {
+      const text = diagnostics
+        .slice(0, 10)
+        .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"))
+        .join("\n")
+      throw new Error(`${srcName} transpile failed:\n${text}`)
+    }
+    fs.writeFileSync(path.join(OUT, outName), result.outputText)
   }
-  fs.writeFileSync(path.join(OUT, "quota.mjs"), result.outputText)
+
+  emit("quota-rows.js", "quota-rows.ts")
+  emit("quota.mjs", "quota.ts")
 }
 
 const load = () => import(pathToFileURL(path.join(OUT, "quota.mjs")).href)
@@ -398,6 +407,66 @@ async function main() {
       const parsed = JSON.parse(await tool.execute({ json: true }))
       assert.equal(parsed.providers[0].entries[0].value, "[redacted]")
     })
+  await test("sidebar rows: capped providers, primary metric + true age, no fake zeros", async () => {
+    const { quotaSidebarRows } = await load()
+
+    const missing = quotaSidebarRows({ exists: false, providers: [] })
+    assert.equal(missing.length, 1)
+    assert.equal(missing[0].tone, "muted")
+    assert.ok(missing[0].value.includes("/quota"), missing[0].value)
+
+    const empty = quotaSidebarRows({ exists: true, providers: [] })
+    assert.equal(empty.length, 1)
+    assert.ok(empty[0].value.includes("empty"), empty[0].value)
+
+    const summary = {
+      exists: true,
+      providers: [
+        {
+          providerId: "alpha",
+          ageMs: 5 * 60 * 1000,
+          entries: [
+            { percentRemaining: 56.9, resultType: "budget" },
+            { value: "$42.82", resultType: "balance" },
+          ],
+        },
+        {
+          providerId: "beta",
+          ageMs: 7 * 60 * 60 * 1000,
+          entries: [{ percentRemaining: 100, resultType: "quota" }],
+        },
+        { providerId: "gamma", ageMs: null, entries: [] },
+        { providerId: "delta", ageMs: null, entries: [{ value: "1" }] },
+      ],
+    }
+
+    const rows = quotaSidebarRows(summary)
+    assert.equal(rows.length, 4) // 3 providers + "+1 more"
+    // balance outranks budget → the balance value is the primary metric
+    assert.equal(rows[0].label, "alpha")
+    assert.ok(rows[0].value.startsWith("$42.82"), rows[0].value)
+    assert.ok(rows[0].value.includes("5m"), rows[0].value)
+    assert.equal(rows[0].tone, "normal")
+
+    // percent-only primary; >6h age is marked stale and toned as a warning
+    assert.equal(rows[1].tone, "warning")
+    assert.ok(rows[1].value.includes("stale"), rows[1].value)
+    assert.ok(rows[1].value.includes("100% left"), rows[1].value)
+    assert.ok(rows[1].value.includes("7h"), rows[1].value)
+
+    // no displayable fields → honest copy, never a fabricated 0
+    assert.equal(rows[2].tone, "muted")
+    assert.equal(rows[2].value, "no values")
+
+    assert.ok(rows[3].value.startsWith("+1 more"), rows[3].value)
+
+    // cap is honoured and never exceeds QUOTA_SIDEBAR_MAX
+    const capped = quotaSidebarRows(summary, { max: 1 })
+    assert.equal(capped[0].label, "alpha")
+    assert.ok(capped[1].value.startsWith("+3 more"), capped[1].value)
+    assert.equal(quotaSidebarRows(summary, { max: 99 }).filter((r) => r.label !== "").length, 3)
+  })
+
   } finally {
     if (prevEnv === undefined) delete process.env.NIGHTMARE_QUOTA_STATE_DIR
     else process.env.NIGHTMARE_QUOTA_STATE_DIR = prevEnv

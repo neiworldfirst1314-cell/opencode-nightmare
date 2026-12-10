@@ -46,6 +46,7 @@ import type { BoxRenderable, RGBA } from "@opentui/core"
 import type { Rpc } from "@opencode/plugin/rpc"
 import { createEffect, createSignal, onMount } from "solid-js"
 import type { CumulativeUsageSnapshot, SettingsSnapshot, StatusSnapshot } from "./settings-rpc.js"
+import { quotaSidebarRows } from "./quota-rows.js"
 
 // ---------------------------------------------------------------- local types
 
@@ -90,9 +91,33 @@ interface SettingsCache {
   sid: string
   scope: SettingsScope
 }
+
+/**
+ * Quota cache for the right rail. Mirrors the subset of `QuotaStateSummary`
+ * the rows need; declared locally so the TUI bundle never imports server
+ * runtime (node:fs/os/path). Provider lists come from `quota.get {json:true}`.
+ */
+interface QuotaProviderView {
+  providerId: string
+  ageMs: number | null
+  entries: { value?: string; percentRemaining?: number; resultType?: string }[]
+}
+interface QuotaStateView {
+  exists: boolean
+  providers: QuotaProviderView[]
+}
+interface QuotaCache {
+  phase: Phase
+  state: QuotaStateView | null
+  error: string
+  /** Last read attempt (rate-limited like status). */
+  at: number
+}
+
 interface TuiCache {
   sessions: Record<string, SessionCache>
   settings: SettingsCache
+  quota: QuotaCache
 }
 
 interface Limit {
@@ -132,6 +157,8 @@ interface ThemeView {
 
 const STATUS_REFRESH_MIN_MS = 1200
 const SETTINGS_FRESH_MS = 3000
+/** The quota cache is refreshed by the quota plugin itself; poll it rarely. */
+const QUOTA_REFRESH_MIN_MS = 30000
 const MAX_SESSION_CACHE = 32
 /** Sidebar keeps the first N models (server order is already total-desc). */
 const MODELS_SHOWN = 4
@@ -140,6 +167,7 @@ function emptyCache(): TuiCache {
   return {
     sessions: {},
     settings: { phase: "idle", snapshot: null, error: "", at: 0, sid: "", scope: "session" },
+    quota: { phase: "idle", state: null, error: "", at: 0 },
   }
 }
 
@@ -832,6 +860,44 @@ function parseStatusReply(
   return { ok: true, snapshot }
 }
 
+/**
+ * Strict parse of `quota.get {json:true}` → sidebar view.
+ * Malformed providers/entries are dropped, never zero-filled; a reply that is
+ * not an object with a providers array is reported as unreadable (null).
+ */
+function parseQuotaState(raw: unknown): QuotaStateView | null {
+  if (!isRecord(raw)) return null
+  const providersRaw = raw.providers
+  if (!Array.isArray(providersRaw)) return null
+  const providers: QuotaProviderView[] = []
+  for (const provider of providersRaw) {
+    if (!isRecord(provider)) continue
+    if (typeof provider.providerId !== "string" || !provider.providerId) continue
+    const entries: QuotaProviderView["entries"] = []
+    if (Array.isArray(provider.entries)) {
+      for (const candidate of provider.entries) {
+        if (!isRecord(candidate)) continue
+        const entry: QuotaProviderView["entries"][number] = {}
+        if (typeof candidate.value === "string" && candidate.value) entry.value = candidate.value
+        if (typeof candidate.percentRemaining === "number" && Number.isFinite(candidate.percentRemaining)) {
+          entry.percentRemaining = candidate.percentRemaining
+        }
+        if (typeof candidate.resultType === "string" && candidate.resultType) {
+          entry.resultType = candidate.resultType
+        }
+        entries.push(entry)
+      }
+    }
+    providers.push({
+      providerId: provider.providerId,
+      ageMs:
+        typeof provider.ageMs === "number" && Number.isFinite(provider.ageMs) ? provider.ageMs : null,
+      entries,
+    })
+  }
+  return { exists: raw.exists === true, providers }
+}
+
 /** Whether the server's final snapshot still carries the value we requested for `key`. */
 function patchMatches(snapshot: SettingsSnapshot, key: string, value: unknown): boolean {
   switch (key) {
@@ -991,6 +1057,10 @@ interface Runtime {
   /** Patch only the server-confirmed per-session switch (no fake full re-read). */
   storeSessionDisabled: (sessionID: string, disabled: boolean) => void
   rpc: () => RpcApi | null
+  /** Quota cache read (global, not per-session). */
+  quota: (force?: boolean) => Promise<QuotaStateView | null>
+  quotaState: () => QuotaStateView | null
+  quotaError: () => string
   selection: () => boolean
   currentSessionID: () => string | undefined
   dispose: () => void
@@ -1210,11 +1280,95 @@ function createRuntime(
     return run
   }
 
+  let quotaInflight: Promise<QuotaStateView | null> | null = null
+
+  const writeQuota = (value: QuotaCache): void => {
+    if (disposed) return
+    try {
+      setCache((draft) => {
+        draft.quota = value
+      })
+    } catch {
+      /* store disposed */
+    }
+  }
+
+  /**
+   * Read the provider quota cache through the server RPC (`json:true`).
+   * Quota is global (not per-session), so this is fetched on mount and on an
+   * explicit refresh only — no timers, no polling.
+   */
+  const loadQuota = (force = false): Promise<QuotaStateView | null> => {
+    if (quotaInflight) return quotaInflight
+    // storage.memory survives plugin hot reloads: an older generation's cache
+    // has no `quota` field, so never read it unguarded.
+    const current: QuotaCache = cache.quota ?? { phase: "idle", state: null, error: "", at: 0 }
+    if (!force && current.at > 0 && Date.now() - current.at < QUOTA_REFRESH_MIN_MS) {
+      return Promise.resolve(current.state)
+    }
+    const rpc = rpcOf(context)
+    if (!rpc || !rpc.quotaGet) {
+      writeQuota({
+        phase: "error",
+        state: current.state,
+        error: "quota RPC unavailable on this server",
+        at: Date.now(),
+      })
+      return Promise.resolve(null)
+    }
+    const quotaGet = rpc.quotaGet
+    const run = (async (): Promise<QuotaStateView | null> => {
+      try {
+        const raw = await quotaGet({ json: true })
+        if (isRecord(raw) && raw.ok === false) {
+          writeQuota({
+            phase: "error",
+            state: cache.quota.state,
+            error: rpcFailure(raw),
+            at: Date.now(),
+          })
+          return null
+        }
+        const state = isRecord(raw) ? parseQuotaState(raw.state) : null
+        if (!state) {
+          writeQuota({
+            phase: "error",
+            state: cache.quota.state,
+            error: "quota.get returned an unreadable state",
+            at: Date.now(),
+          })
+          return null
+        }
+        writeQuota({ phase: "ready", state, error: "", at: Date.now() })
+        return state
+      } catch (err) {
+        writeQuota({
+          phase: "error",
+          state: cache.quota.state,
+          error: errorText(err),
+          at: Date.now(),
+        })
+        return null
+      }
+    })()
+    quotaInflight = run
+    void run.finally(() => {
+      if (quotaInflight === run) quotaInflight = null
+    })
+    return run
+  }
+
   return {
     context,
     cache,
     status: loadStatus,
     settings: loadSettings,
+    quota: loadQuota,
+    quotaState: () => {
+      const q = cache.quota
+      return q && q.phase === "ready" ? q.state : null
+    },
+    quotaError: () => cache.quota?.error ?? "",
     settingsSnapshot: () => {
       const s = cache.settings
       return s.phase === "ready" && s.scope === "session" ? s.snapshot : null
@@ -1981,10 +2135,24 @@ async function openSettingsDialog(
 async function refreshCurrent(runtime: Runtime, sessionID: string | undefined): Promise<boolean> {
   const sid = sessionID ?? runtime.currentSessionID()
   const statusPromise = sid ? runtime.status(sid, true) : Promise.resolve(null)
-  const [status, settings] = await Promise.all([statusPromise, runtime.settings(true, sid)])
+  const [status, settings, quota] = await Promise.all([
+    statusPromise,
+    runtime.settings(true, sid),
+    runtime.quota(true),
+  ])
   const ok = (!sid || status !== null) && settings !== null
   if (ok) {
-    toast(runtime, sid ? "server snapshot refreshed" : "server settings refreshed", "success")
+    toast(
+      runtime,
+      quota !== null
+        ? sid
+          ? "server snapshot + quota refreshed"
+          : "server settings + quota refreshed"
+        : sid
+          ? "server snapshot refreshed (quota unavailable)"
+          : "server settings refreshed (quota unavailable)",
+      quota !== null ? "success" : "warning",
+    )
   } else {
     const bits: string[] = []
     if (sid && !status) bits.push(`status: ${clip(runtime.statusError(sid) || "unavailable", 70)}`)
@@ -2258,6 +2426,9 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
   // because storage.memory survives generations with its old snapshot.
   onMount(() => {
     void props.runtime.settings(true)
+    // Quota is global (not per-session); one read on mount, refreshed by the
+    // explicit `refresh` row or by clicking a quota row.
+    void props.runtime.quota(false)
   })
   createEffect(() => {
     const sid = props.sessionID
@@ -2525,6 +2696,55 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
           valueColor={hostUsage() ? th.text : th.muted}
         />,
       )
+      // Provider quota/balance from the read-only quota cache (global, not
+      // per-session). Missing/empty cache is stated honestly; never zero-filled.
+      // Click a provider row to open the full text report dialog.
+      rows.push(
+        <SectionHeader
+          theme={th}
+          compact={c}
+          label={c ? "QUOTA" : "QUOTA / BALANCE"}
+          hint={runtime.quotaState() ? "cache" : runtime.quotaError() ? "unavailable" : "…"}
+        />,
+      )
+      {
+        const quota = runtime.quotaState()
+        if (quota) {
+          for (const row of quotaSidebarRows(quota, { max: c ? 2 : 3 })) {
+            rows.push(
+              <Row
+                runtime={runtime}
+                theme={th}
+                label={row.label}
+                labelWidth={c ? 9 : 13}
+                labelTruncate={true}
+                value={row.value}
+                valueColor={
+                  row.tone === "warning" ? th.warning : row.tone === "muted" ? th.muted : th.text
+                }
+                onActivate={() => {
+                  runAction(openQuotaDialog(runtime))
+                }}
+              />,
+            )
+          }
+        } else {
+          rows.push(
+            <Row
+              runtime={runtime}
+              theme={th}
+              label={c ? "quo" : "quota"}
+              labelWidth={c ? 5 : 9}
+              value={runtime.quotaError() ? "unavailable (RPC)" : "loading…"}
+              valueColor={runtime.quotaError() ? th.warning : th.muted}
+              action={runtime.quotaError() ? "retry" : undefined}
+              onActivate={() => {
+                runAction(runtime.quota(true))
+              }}
+            />,
+          )
+        }
+      }
       // Per-model usage (quota-style). Server order is total-desc; never re-sort.
       // Missing data is "no model data", never a fabricated 0.
       rows.push(
