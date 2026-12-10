@@ -62,6 +62,7 @@ type SettingKey =
   | "mirrorModel"
   | "orchestratorPersona"
   | "subagentConcurrency"
+  | "maxFixRounds"
   | "disabledTools"
   | "budgetSoft"
   | "budgetHard"
@@ -604,9 +605,18 @@ function parseSettingsSnapshot(raw: unknown): SettingsSnapshot | null {
   if (!Array.isArray(raw.disabledTools) || raw.disabledTools.some((t) => typeof t !== "string")) {
     return null
   }
+  if (
+    typeof raw.maxFixRounds !== "number" ||
+    !Number.isInteger(raw.maxFixRounds) ||
+    raw.maxFixRounds < 0 ||
+    raw.maxFixRounds > 10
+  ) {
+    return null
+  }
   const mirrorModel: string | null = raw.mirrorModel
   const orchestratorPersona: string = raw.orchestratorPersona
   const subagentConcurrency: number = raw.subagentConcurrency
+  const maxFixRounds: number = raw.maxFixRounds
   const disabledTools: string[] = raw.disabledTools as string[]
   if (!isRecord(raw.budget)) return null
   const soft = parseLimit(raw.budget.soft)
@@ -627,6 +637,7 @@ function parseSettingsSnapshot(raw: unknown): SettingsSnapshot | null {
     mirrorModel,
     orchestratorPersona,
     subagentConcurrency,
+    maxFixRounds,
     disabledTools,
     budget: { soft, hard },
     context: { warnAt, forceAt, action },
@@ -917,6 +928,8 @@ function patchMatches(snapshot: SettingsSnapshot, key: string, value: unknown): 
       return typeof value === "string" && value.trim() === snapshot.orchestratorPersona
     case "subagentConcurrency":
       return value === snapshot.subagentConcurrency
+    case "maxFixRounds":
+      return value === snapshot.maxFixRounds
     case "disabledTools": {
       if (!Array.isArray(value) || value.some((t) => typeof t !== "string")) return false
       const norm = (list: string[]) => [...list].map((t) => t.trim()).filter(Boolean).sort()
@@ -964,6 +977,8 @@ function describeSetting(snapshot: SettingsSnapshot, key: SettingKey): string {
       }`
     case "subagentConcurrency":
       return `subagent concurrency ${snapshot.subagentConcurrency} running (total unlimited)`
+    case "maxFixRounds":
+      return `assess rework ceiling ${snapshot.maxFixRounds} round${snapshot.maxFixRounds === 1 ? "" : "s"} (0 = never rework)`
     case "disabledTools":
       return `blocked tools ${snapshot.disabledTools.length ? snapshot.disabledTools.join(", ") : "none"}`
     case "budgetSoft":
@@ -1476,6 +1491,29 @@ async function promptPositiveInt(
   return n
 }
 
+async function promptReworkRounds(
+  runtime: Runtime,
+  title: string,
+  current: number,
+): Promise<number | null> {
+  const raw = await runtime.context.ui.dialog.prompt({
+    title,
+    value: String(current),
+  })
+  if (raw === undefined) return null
+  const text = String(raw).trim()
+  if (!/^\d+$/.test(text)) {
+    toast(runtime, `"${clip(text, 24)}" is not an integer — unchanged`, "warning")
+    return null
+  }
+  const n = Number(text)
+  if (!Number.isSafeInteger(n) || n < 0 || n > 10) {
+    toast(runtime, "rework ceiling must be an integer 0..10 (0 = never rework) — unchanged", "warning")
+    return null
+  }
+  return n
+}
+
 async function promptRatio(runtime: Runtime, title: string, current: number): Promise<number | null> {
   const raw = await runtime.context.ui.dialog.prompt({
     title,
@@ -1828,6 +1866,17 @@ async function editSetting(
     return
   }
 
+  if (key === "maxFixRounds") {
+    const n = await promptReworkRounds(
+      runtime,
+      "assess rework ceiling — max fix rounds before it stops and reports (0-10; 0 = never rework)",
+      cfg.maxFixRounds,
+    )
+    if (n === null) return
+    await applySetting(runtime, { maxFixRounds: n }, "maxFixRounds", sessionID, scope)
+    return
+  }
+
   if (key === "disabledTools") {
     // Prefer the server's registered-tool list so the user can toggle names
     // instead of retyping a comma-separated list. Any failure (old server,
@@ -2087,6 +2136,14 @@ async function openSettingsDialog(
             "Max subagents RUNNING at once (1-5). This is concurrency, not a total cap: keep spawning as slots free.",
         },
         {
+          title: `Assess rework ceiling · ${current.maxFixRounds} round${
+            current.maxFixRounds === 1 ? "" : "s"
+          }`,
+          value: "maxFixRounds",
+          description:
+            "How many fix rounds the Assesser may request before it stops and reports honestly (0-10; 0 = never rework). Applies per session unless saved globally.",
+        },
+        {
           title: `Blocked tools · ${current.disabledTools.length ? current.disabledTools.join(", ") : "none"}`,
           value: "disabledTools",
           description:
@@ -2253,7 +2310,9 @@ function statusReport(runtime: Runtime, sessionID: string, snapshot: StatusSnaps
         cfg.mirrorModel ?? "inherit session"
       }, orchestrator persona ${
         cfg.orchestratorPersona ? `${cfg.orchestratorPersona.length} chars` : "none"
-      }, subagent concurrency ${cfg.subagentConcurrency} running (total unlimited), blocked tools ${
+      }, subagent concurrency ${cfg.subagentConcurrency} running (total unlimited), assess rework ceiling ${
+        cfg.maxFixRounds
+      } round${cfg.maxFixRounds === 1 ? "" : "s"}, blocked tools ${
         cfg.disabledTools.length ? cfg.disabledTools.join(", ") : "none"
       }; budget soft ${fmtLimit(
         cfg.budget.soft,
@@ -2847,6 +2906,26 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
             cfg
               ? () => {
                   runAction(editSetting(runtime, "mirrorTarget", props.sessionID))
+                }
+              : undefined
+          }
+        />,
+      )
+      // Assesser rework ceiling: user-decided number of fix rounds before the
+      // assess stops and reports honestly (0 = never rework).
+      rows.push(
+        <Row
+          runtime={runtime}
+          theme={th}
+          label={c ? "fix" : "rework"}
+          labelWidth={c ? 5 : 9}
+          value={cfg ? `${cfg.maxFixRounds} round${cfg.maxFixRounds === 1 ? "" : "s"}` : "unavailable"}
+          valueColor={cfg ? th.text : th.muted}
+          action={cfg ? "edit" : undefined}
+          onActivate={
+            cfg
+              ? () => {
+                  runAction(editSetting(runtime, "maxFixRounds", props.sessionID))
                 }
               : undefined
           }

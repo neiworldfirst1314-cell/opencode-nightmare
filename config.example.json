@@ -7,6 +7,7 @@
     "permissions": "全局权限开关：sandbox（默认）| full。full 下普通工具不额外拦截；denylist 破坏性指令在 before 门强制拒绝、full 也绕不过。环境变量 NIGHTMARE_PERMISSIONS_MODE 覆盖文件值（显式 loadConfig 参数优先）。",
     "persona": "全局共享人设（≤10k，所有会话一致）：启动时回填；nightmare_persona_set 默认 scope=global 并持久化到这里。",
     "subagentConcurrency": "同时运行的子代理上限（1..5，默认 5）。这是并发上限，不是总量：跑完一个可以继续开下一个，总子代理数不封顶。通过 orchestrator system prompt 注入生效。",
+    "maxFixRounds": "验收返工最多轮次（0..10，默认 2）。0 = 有缺陷也不返工、直接如实停止。超过轮次后 assess 不再下发 fix，而是停止并上报；可用 /nightmare-settings 或 TUI 侧栏 rework 行按会话/全局修改，环境变量 NIGHTMARE_MAX_FIX_ROUNDS 亦可。",
     "disabledTools": "默认 [\"question\"]：全自动流程里 question 会等待人工输入、打断无人值守。可在设置里改（清空即全部放行）。"
   },
   "budget": {
@@ -27,6 +28,7 @@
   "autoRun": true,
   "profileAutoCollect": false,
   "subagentConcurrency": 5,
+  "maxFixRounds": 2,
   "persona": "",
   "orchestratorPersona": "",
   "mirror": {

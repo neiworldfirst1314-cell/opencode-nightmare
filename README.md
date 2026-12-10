@@ -74,6 +74,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 |---|---|---|
 | `budget.soft/hard.{limit,unit}` | `soft 100000 tokens / hard 200000 tokens` | soft 超限仅 `warn` 参考（永不阻断）；hard 超限抛错终止一切（含 commit）；`hard>=soft` 同单位时自动钳制 |
 | `refineAfterAccept` | `false` | 验收无不足且预算充足时做一次 polish，否则直接通过 |
+| `maxFixRounds` | `2` | 验收返工最多轮次（`0..10`；`0` = 有缺陷也不返工）。超出后 assess 不再下发 fix，而是停止并如实上报；`NIGHTMARE_MAX_FIX_ROUNDS` 可覆盖；TUI 侧栏 `rework` 行 / `/nightmare-settings` 可按会话或全局修改 |
 | `context.warnAt/forceAt/action` | `0.7/0.9/ask` | 接近阈值自判提示；达强制值 `action:compact` 且宿主有 `client.session.compact` 才调宿主 compact，缺失/失败时只记日志降级提示（server 侧 context 不转人工确认；TUI 设置对话框的 confirm 是另一条设置变更流程） |
 | `disabledTools` | `["question"]` | 执行前拦截并说明原因；默认拦 `question`（无人值守时它会等待人工输入）。TUI 设置里是可勾选列表（`tools.list`，逐个切换/清空），也可在配置里直接增删；清空即全部放行 |
 | `permissions.mode` | `sandbox` | 全局权限开关：`sandbox`（默认，外部工具 advisory warn）/`full`（普通工具不拦截）；denylist 破坏性指令（`rm -rf /`、`mkfs`、`dd`、fork 炸弹、包管理器装/更、`/etc /boot /sys /proc` 写、`chmod -R 777 /` 等 13 项，见 `docs/PERMISSIONS.md`）在 `before` 门首行强制拒绝，`full` 也绕不过 |
@@ -119,7 +120,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
   与 JSON 工具是两个独立能力，文档中不要混称。
 - TUI slash（`context.keymap.layer`，同时进命令面板）：
   - `/nightmare-settings`：编辑**当前会话**的 permissions.mode、budget soft/hard、
-    context warn/force/action、mirror target、refineAfterAccept 等；默认 `scope:"session"`，
+    context warn/force/action、mirror target、refineAfterAccept、maxFixRounds 等；默认 `scope:"session"`，
     只影响当前会话、不写配置文件，其他/新会话仍用全局值。
   - `/nightmare_settings_global`（别名 `/nightmare-settings-global`）：编辑**全局默认值**，
     持久化写入 `NIGHTMARE_CONFIG`；新会话继承，当前会话没有自己的覆盖时也立即跟随。

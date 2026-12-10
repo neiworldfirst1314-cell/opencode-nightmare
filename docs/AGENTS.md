@@ -30,7 +30,9 @@ fail ≤ 50、log ≤ 8KiB、config 快照 ≤ 64KiB、todo 快照 ≤ 200 条�
 todolist 清空
    │
    ▼
-findings.length > 0 ? ──是──┬── 预算充足(verdict==ok) → pass:false + fix{findings, instruction, maxRounds:2}
+findings.length > 0 ? ──是──┬── 预算充足(verdict==ok)
+   │                         │     ├── 已用轮次 < maxFixRounds → pass:false + fix{findings, instruction, maxRounds}
+   │                         │     └── 已用轮次 ≥ maxFixRounds → pass:false，无fix（已达上限，如实停止）
    │                         └── 预算不足 → pass:false，无fix（如实上报停止）
    │
    否
@@ -45,6 +47,10 @@ pass:true + refined:false（直接通过）
 
 机读结论：`{ pass, findings, fixed, refined, fix?, note }`。
 `refineAfterAccept` 默认 `false`；解析：显式参数 > `NIGHTMARE_REFINE_AFTER_ACCEPT=1` > 默认。
+`maxFixRounds` 默认 `2`（范围 `0..10`，`0` = 有缺陷也不返工）；解析：显式参数 >
+`NIGHTMARE_MAX_FIX_ROUNDS` > 默认，越界由 `clampFixRounds` 收敛。用户可通过
+`/nightmare-settings` 或 TUI 侧栏 `rework` 行按会话/全局改；全局写入落到
+`nightmare.config.json` 的 `maxFixRounds`。
 预算充足定义：`getBudgetState(...).verdict === "ok"`（`warn/stop` 均视为不足）。
 
 ## 3. Testflight 套件

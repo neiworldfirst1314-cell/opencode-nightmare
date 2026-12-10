@@ -26,6 +26,7 @@ import { pendingDistill, clearExcerpts } from "./preferences.js"
 import { getPersona } from "./persona.js"
 import { applyMirrorResult, buildMirrorTask } from "./agents/mirror.js"
 import type { MirrorTarget } from "./agents/mirror.js"
+import { MAX_FIX_ROUNDS_CAP } from "./agents/assesser.js"
 import { defaultTodoStore } from "./todo.js"
 
 // ---------------------------------------------------------------- contract
@@ -66,6 +67,8 @@ const settingsPatchSchema = {
     budgetSoft: trackSchema,
     budgetHard: trackSchema,
     subagentConcurrency: { type: "integer", minimum: 1, maximum: MAX_SUBAGENT_CONCURRENCY },
+    /** Assesser rework ceiling: 0 = never rework, up to MAX_FIX_ROUNDS_CAP. */
+    maxFixRounds: { type: "integer", minimum: 0, maximum: MAX_FIX_ROUNDS_CAP },
     disabledTools: { type: "array", items: { type: "string", maxLength: 64 } },
     context: {
       type: "object",
@@ -195,6 +198,8 @@ export interface SettingsSnapshot {
   orchestratorPersona: string
   /** Concurrently running subagents (1..5). Total spawned over the task is NOT capped. */
   subagentConcurrency: number
+  /** Assesser rework ceiling (0..MAX_FIX_ROUNDS_CAP; 0 = never rework). */
+  maxFixRounds: number
   /** Tools refused before execution. Default `["question"]` for unattended automation. */
   disabledTools: string[]
   budget: { soft: BudgetTrack; hard: BudgetTrack }
@@ -250,6 +255,13 @@ function cleanBool(v: unknown): boolean | undefined {
 function cleanSubagentConcurrency(v: unknown): number | undefined {
   const n = typeof v === "number" ? v : Number(v)
   if (!Number.isInteger(n) || n < 1 || n > MAX_SUBAGENT_CONCURRENCY) return undefined
+  return n
+}
+
+/** Assesser rework ceiling: integer 0..MAX_FIX_ROUNDS_CAP (0 = never rework). */
+function cleanFixRounds(v: unknown): number | undefined {
+  const n = typeof v === "number" ? v : Number(v)
+  if (!Number.isInteger(n) || n < 0 || n > MAX_FIX_ROUNDS_CAP) return undefined
   return n
 }
 
@@ -333,6 +345,8 @@ export interface ValidatedPatch {
   orchestratorPersona?: string
   /** Concurrently running subagents (1..5). Total spawned over the task is unlimited. */
   subagentConcurrency?: number
+  /** Assesser rework ceiling (0..MAX_FIX_ROUNDS_CAP; 0 = never rework). */
+  maxFixRounds?: number
   /** Tools refused before execution. `[]` clears; default blocks `question`. */
   disabledTools?: string[]
   budgetSoft?: BudgetTrack
@@ -380,6 +394,11 @@ export function validateSettingsPatch(
     const n = cleanSubagentConcurrency(input.subagentConcurrency)
     if (n !== undefined) out.subagentConcurrency = n
     else out.rejected.push(`subagentConcurrency must be an integer 1..${MAX_SUBAGENT_CONCURRENCY} (running concurrency; total is unlimited)`)
+  }
+  if (input.maxFixRounds !== undefined) {
+    const n = cleanFixRounds(input.maxFixRounds)
+    if (n !== undefined) out.maxFixRounds = n
+    else out.rejected.push(`maxFixRounds must be an integer 0..${MAX_FIX_ROUNDS_CAP} (0 = never rework)`)
   }
   if (input.disabledTools !== undefined) {
     const list = cleanToolList(input.disabledTools)

@@ -16,7 +16,7 @@ import type { UsageStats } from "../usage.js";
 
 /** 全系统至多 5 个 agent 并发（硬上限）。 */
 export const MAX_AGENTS = 5;
-/** 单任务返工最大轮次（与 assesser.MAX_FIX_ROUNDS 对齐，超轮即停止）。 */
+/** 单任务返工最大轮次默认值（与 assesser.MAX_FIX_ROUNDS 对齐；用户可用 maxFixRounds 覆盖）。 */
 export const MAX_FIX_ROUNDS = 2;
 /** 配置/快照 JSON 上限（字符，低内存 guard，超出截断）。 */
 export const FORK_CONFIG_MAX = 65_536;
@@ -290,26 +290,29 @@ export function decideAfterAssess(
   verdict: AssesserVerdict,
   fixRoundsUsed: number,
   budgetSufficient: boolean,
+  /** User-configured rework ceiling (0..MAX_FIX_ROUNDS_CAP); defaults to MAX_FIX_ROUNDS. */
+  maxRounds: number = MAX_FIX_ROUNDS,
 ): AssessDecision {
   const used = Number.isInteger(fixRoundsUsed) && fixRoundsUsed > 0 ? fixRoundsUsed : 0;
+  const ceiling = Number.isInteger(maxRounds) && maxRounds >= 0 ? maxRounds : MAX_FIX_ROUNDS;
   if (verdict.pass) {
     if (verdict.refined) {
       return { next: "polish", spawnFixer: false, reason: "assess 通过且 refined=true：做一次 polish 后结束。" };
     }
     return { next: "done", spawnFixer: false, reason: "assess 通过：直接结束。" };
   }
-  if (verdict.fix && budgetSufficient && used < MAX_FIX_ROUNDS) {
+  if (verdict.fix && budgetSufficient && used < ceiling) {
     return {
       next: "fix",
       spawnFixer: true,
-      reason: `assess 未通过：激活 fixer（第 ${used + 1}/${MAX_FIX_ROUNDS} 轮），修完回 work 重跑 testflight + assess。`,
+      reason: `assess 未通过：激活 fixer（第 ${used + 1}/${ceiling} 轮），修完回 work 重跑 testflight + assess。`,
     };
   }
   return {
     next: "stopped",
     spawnFixer: false,
     reason: verdict.fix
-      ? `assess 未通过但返工轮次已用尽（${used}/${MAX_FIX_ROUNDS}）：如实上报停止。`
+      ? `assess 未通过但返工轮次已用尽（${used}/${ceiling}）：如实上报停止。`
       : "assess 未通过且预算不足：如实上报停止，不再返工。",
   };
 }
@@ -774,8 +777,11 @@ export function decideRunAfterCompare(
   compare: RunCompare,
   budgetSufficientHard: boolean,
   roundsUsed: number,
+  /** User-configured rework ceiling; defaults to MAX_FIX_ROUNDS. */
+  maxRounds: number = MAX_FIX_ROUNDS,
 ): RunAssessDecision {
   const used = Number.isInteger(roundsUsed) && (roundsUsed as number) > 0 ? (roundsUsed as number) : 0;
+  const ceiling = Number.isInteger(maxRounds) && maxRounds >= 0 ? maxRounds : MAX_FIX_ROUNDS;
   const gaps = Array.isArray(compare?.gaps) ? compare.gaps : [];
   const match = compare?.match === true;
   if (match) {
@@ -788,18 +794,18 @@ export function decideRunAfterCompare(
       reason: "run assess 自相矛盾（match=false 但 gaps 为空）：请模型补齐 gaps 后重报，本轮不计返工，终态 stopped 待人工复核。",
     };
   }
-  if (budgetSufficientHard && used < MAX_FIX_ROUNDS) {
+  if (budgetSufficientHard && used < ceiling) {
     return {
       next: "fixing",
       pass: false,
-      reason: `run assess 未通过（${gaps.length} 项 gaps，hard 预算充足）：进入 fix/细化轮（第 ${used + 1}/${MAX_FIX_ROUNDS} 轮）。`,
+      reason: `run assess 未通过（${gaps.length} 项 gaps，hard 预算充足）：进入 fix/细化轮（第 ${used + 1}/${ceiling} 轮）。`,
     };
   }
   return {
     next: "stopped",
     pass: false,
     reason: budgetSufficientHard
-      ? `run assess 未通过但返工轮次已用尽（${used}/${MAX_FIX_ROUNDS}）：如实上报停止。`
+      ? `run assess 未通过但返工轮次已用尽（${used}/${ceiling}）：如实上报停止。`
       : "run assess 未通过且 hard 预算用尽：如实上报停止，不再返工。",
   };
 }

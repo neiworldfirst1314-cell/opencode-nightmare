@@ -42,20 +42,31 @@ export interface AssesserFixTask {
   maxRounds: number;
 }
 
+/** 默认返工最大轮次（超轮即停止，防止无限返工烧预算）。 */
+export const MAX_FIX_ROUNDS = 2;
+/** 返工轮次上限（用户可配范围 0..MAX_FIX_ROUNDS_CAP；0 = 不返工）。 */
+export const MAX_FIX_ROUNDS_CAP = 10;
+
 export interface AssesserConfig {
   /**
    * 验收通过后是否做一次细化（默认 false = 直接通过）。
    * 开启且预算充足时，结论 refined=true（恰好一次 polish，不循环）。
    */
   refineAfterAccept: boolean;
+  /**
+   * 最多返工轮次（用户可配；0 = 有缺陷也不返工，直接如实停止）。
+   * 默认 MAX_FIX_ROUNDS，上限 MAX_FIX_ROUNDS_CAP。
+   */
+  maxFixRounds: number;
 }
 
 export const DEFAULT_ASSESSER_CONFIG: AssesserConfig = {
   refineAfterAccept: false,
+  maxFixRounds: MAX_FIX_ROUNDS,
 };
 
 /**
- * 解析验收配置：显式参数 > NIGHTMARE_REFINE_AFTER_ACCEPT 环境变量 > 默认。
+ * 解析验收配置：显式参数 > NIGHTMARE_REFINE_AFTER_ACCEPT / NIGHTMARE_MAX_FIX_ROUNDS 环境变量 > 默认。
  * 显式参数未给出的字段才走 env；"1"/"true"（大小写不敏感）视为开。
  */
 export function resolveAssesserConfig(explicit?: Partial<AssesserConfig>): AssesserConfig {
@@ -64,6 +75,10 @@ export function resolveAssesserConfig(explicit?: Partial<AssesserConfig>): Asses
     const v = (process.env.NIGHTMARE_REFINE_AFTER_ACCEPT ?? "").trim().toLowerCase();
     if (v === "1" || v === "true") cfg.refineAfterAccept = true;
   }
+  if (explicit?.maxFixRounds === undefined) {
+    cfg.maxFixRounds = clampFixRounds(process.env.NIGHTMARE_MAX_FIX_ROUNDS);
+  }
+  cfg.maxFixRounds = clampFixRounds(cfg.maxFixRounds);
   return cfg;
 }
 
@@ -101,8 +116,14 @@ export interface AssessInput {
 
 /** 缺陷清单上限（低内存 guard，超出截断并在 note 中声明）。 */
 export const MAX_FINDINGS = 50;
-/** 默认返工最大轮次（超轮即停止，防止无限返工烧预算）。 */
-export const MAX_FIX_ROUNDS = 2;
+
+/** Clamp a user/env value into 0..MAX_FIX_ROUNDS_CAP. Non-numbers fall back. */
+export function clampFixRounds(value: unknown, fallback: number = MAX_FIX_ROUNDS): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || !Number.isInteger(n)) return fallback;
+  if (n < 0) return 0;
+  return Math.min(n, MAX_FIX_ROUNDS_CAP);
+}
 
 // ---------------------------------------------------------------- 触发条件
 
@@ -153,6 +174,20 @@ export function assess(input: AssessInput): AssesserVerdict {
       const roundsUsed = Number.isInteger(input.fixRoundsUsed) && (input.fixRoundsUsed as number) > 0
         ? (input.fixRoundsUsed as number)
         : 0;
+      const maxRounds = clampFixRounds(cfg.maxFixRounds);
+      // User-configured ceiling: once the used rounds reach it, stop honestly
+      // instead of handing back another fix task (0 = never rework).
+      if (roundsUsed >= maxRounds) {
+        return {
+          pass: false,
+          findings,
+          fixed,
+          refined: false,
+          note:
+            `nightmare assess: 未通过，发现 ${findings.length} 项缺陷（major ${majors}），` +
+            `已达返工上限 ${roundsUsed}/${maxRounds}，停止返工并如实上报${truncNote}。`,
+        };
+      }
       return {
         pass: false,
         findings,
@@ -163,10 +198,10 @@ export function assess(input: AssessInput): AssesserVerdict {
           findings,
           instruction:
             `返工：修复上述 ${findings.length} 项缺陷（major ${majors} 项优先），` +
-            `修复后重新跑 testflight + assess。已用返工轮次 ${roundsUsed}/${MAX_FIX_ROUNDS}。`,
-          maxRounds: MAX_FIX_ROUNDS,
+            `修复后重新跑 testflight + assess。已用返工轮次 ${roundsUsed}/${maxRounds}。`,
+          maxRounds,
         },
-        note: `nightmare assess: 未通过，发现 ${findings.length} 项缺陷（major ${majors}），已返回 fix 任务${truncNote}。`,
+        note: `nightmare assess: 未通过，发现 ${findings.length} 项缺陷（major ${majors}），已返回 fix 任务（上限 ${maxRounds} 轮）${truncNote}。`,
       };
     }
     return {
@@ -233,7 +268,7 @@ export function createAssesserTool(
       ? { ...DEFAULT_ASSESSER_CONFIG, ...config(sid) }
       : { ...DEFAULT_ASSESSER_CONFIG, ...(config ?? {}) };
   return {
-    description: "验收：todolist 清空后触发；有不足预算足则返回 fix 任务，预算不足如实停止；无不足按 refineAfterAccept 决定 polish 或直接通过。",
+    description: "验收：todolist 清空后触发；有不足预算足则返回 fix 任务（轮次上限由 maxFixRounds 决定，0 = 不返工），预算不足或已达上限如实停止；无不足按 refineAfterAccept 决定 polish 或直接通过。",
     args: {
       type: "object",
       properties: {

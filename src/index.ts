@@ -40,6 +40,7 @@ import {
   resolveAssesserConfig,
   shouldTriggerAssess,
   assess,
+  clampFixRounds,
 } from "./agents/assesser.js"
 import type { AssesserVerdict, AssesserConfig } from "./agents/assesser.js"
 import { createTestflightTool } from "./agents/testflight.js"
@@ -118,6 +119,11 @@ export interface NightmareConfig {
   repo: { maxFiles: number; maxBytes: number; maxDepth: number }
   /** 验收通过后是否做一次细化（默认 false；未设置时走 NIGHTMARE_REFINE_AFTER_ACCEPT 环境变量）。 */
   refineAfterAccept?: boolean
+  /**
+   * 验收返工最多轮次（用户可配，0..10；0 = 有缺陷也不返工，直接如实停止）。
+   * 未设置时走 NIGHTMARE_MAX_FIX_ROUNDS 环境变量，再退默认 2。
+   */
+  maxFixRounds?: number
   /** 工具结果文本自动记入偏好片段缓冲（默认 true；失败/超限不抛，静默跳过）。 */
   profileAutoCollect: boolean
   /**
@@ -158,6 +164,7 @@ export const DEFAULT_CONFIG: NightmareConfig = {
   profileAutoCollect: false,
   autoRun: true,
   subagentConcurrency: MAX_SUBAGENT_CONCURRENCY,
+  maxFixRounds: MAX_FIX_ROUNDS,
   orchestratorPersona: "",
   repo: { maxFiles: 200, maxBytes: 65_536, maxDepth: 5 },
 }
@@ -247,6 +254,10 @@ export async function loadConfig(explicit?: Partial<NightmareConfig>): Promise<N
     const n = typeof cfg.subagentConcurrency === "number" ? cfg.subagentConcurrency : Number(cfg.subagentConcurrency)
     cfg.subagentConcurrency =
       Number.isInteger(n) && n >= 1 && n <= MAX_SUBAGENT_CONCURRENCY ? n : MAX_SUBAGENT_CONCURRENCY
+  }
+  // Assesser rework ceiling: integer 0..MAX_FIX_ROUNDS_CAP; invalid/missing → default.
+  if (cfg.maxFixRounds !== undefined) {
+    cfg.maxFixRounds = clampFixRounds(cfg.maxFixRounds, MAX_FIX_ROUNDS)
   }
   // refuse invalid values instead of injecting garbage or truncating text).
   const mirrorModelRaw = cfg.mirror?.model
@@ -977,10 +988,11 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   const dirOf = (ctxDir?: string) =>
     ctxDir ?? (host as { directory?: string })?.directory ?? instanceDir ?? process.cwd()
   // Assesser config: explicit NightmareConfig value wins; otherwise env/default
-  // via resolveAssesserConfig (NIGHTMARE_REFINE_AFTER_ACCEPT).
-  const assesserCfg = resolveAssesserConfig(
-    cfg.refineAfterAccept === undefined ? undefined : { refineAfterAccept: cfg.refineAfterAccept },
-  )
+  // via resolveAssesserConfig (NIGHTMARE_REFINE_AFTER_ACCEPT / NIGHTMARE_MAX_FIX_ROUNDS).
+  const assesserCfg = resolveAssesserConfig({
+    ...(cfg.refineAfterAccept === undefined ? {} : { refineAfterAccept: cfg.refineAfterAccept }),
+    ...(cfg.maxFixRounds === undefined ? {} : { maxFixRounds: cfg.maxFixRounds }),
+  })
   // Mirror config: explicit NightmareConfig value wins; otherwise env/default
   // via resolveMirrorConfig (NIGHTMARE_MIRROR_TARGET).
   const mirrorTarget = cfg.mirror?.target
@@ -1003,6 +1015,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     orchestratorPersona?: string
     subagentConcurrency?: number
     refineAfterAccept?: boolean
+    maxFixRounds?: number
   }
   const sessionSettings = new Map<string, SessionSettings>()
   const MAX_SESSION_SETTINGS = 100
@@ -1061,6 +1074,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       mirror,
       orchestratorPersona: o.orchestratorPersona ?? cfg.orchestratorPersona,
       subagentConcurrency: o.subagentConcurrency ?? cfg.subagentConcurrency,
+      maxFixRounds: o.maxFixRounds ?? cfg.maxFixRounds,
     }
   }
   /** Session override → cfg.mirror.target → env/default (mirrorCfg). */
@@ -1084,6 +1098,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   const buildDynamicTools = (): Record<string, ToolDef> => ({
     nightmare_assess: createAssesserTool(dualProbe, (sid) => ({
       refineAfterAccept: effectiveCfg(sid).refineAfterAccept ?? assesserCfg.refineAfterAccept,
+      maxFixRounds: effectiveCfg(sid).maxFixRounds ?? assesserCfg.maxFixRounds,
     })),
     nightmare_mirror: createMirrorTool(readDistill, applyResult, (sid) => ({
       defaultTarget: effectiveMirrorTarget(sid),
@@ -1278,6 +1293,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       mirrorModel: typeof e.mirror?.model === "string" && e.mirror.model.trim() ? e.mirror.model.trim() : null,
       orchestratorPersona: e.orchestratorPersona ?? "",
       subagentConcurrency: e.subagentConcurrency,
+      maxFixRounds: clampFixRounds(e.maxFixRounds ?? assesserCfg.maxFixRounds),
       disabledTools: [...e.disabledTools],
       budget: e.budget,
       context: e.context,
@@ -1469,6 +1485,10 @@ async function buildNightmare(host: unknown, instanceDir: string) {
           next.subagentConcurrency = v.subagentConcurrency
           applied.push("subagentConcurrency")
         }
+        if (v.maxFixRounds !== undefined) {
+          next.maxFixRounds = v.maxFixRounds
+          applied.push("maxFixRounds")
+        }
         if (v.disabledTools !== undefined) {
           next.disabledTools = v.disabledTools
           applied.push("disabledTools")
@@ -1522,6 +1542,11 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         cfg.subagentConcurrency = v.subagentConcurrency
         applied.push("subagentConcurrency")
       }
+      if (v.maxFixRounds !== undefined) {
+        cfg.maxFixRounds = v.maxFixRounds
+        assesserCfg.maxFixRounds = v.maxFixRounds
+        applied.push("maxFixRounds")
+      }
       if (v.disabledTools !== undefined) {
         cfg.disabledTools = v.disabledTools
         applied.push("disabledTools")
@@ -1552,6 +1577,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       }
       if (v.context) persistPatch.context = cfg.context
       if (v.subagentConcurrency !== undefined) persistPatch.subagentConcurrency = cfg.subagentConcurrency
+      if (v.maxFixRounds !== undefined) persistPatch.maxFixRounds = cfg.maxFixRounds
       if (v.disabledTools !== undefined) persistPatch.disabledTools = cfg.disabledTools
       let persisted = true
       let persistError: string | undefined
