@@ -111,6 +111,16 @@ function readFileState(file: string): PersistedSessionState {
 let cachedPath = ""
 let cachedState: PersistedSessionState | null = null
 
+// Monotonic write clock: burst writes inside the same millisecond must still
+// order deterministically, otherwise the LRU "newest 100" prune can evict the
+// wrong record when many `updatedAt` values tie.
+let lastStamp = 0
+function nextUpdatedAt(): number {
+  const now = Date.now()
+  lastStamp = now > lastStamp ? now : lastStamp + 1
+  return lastStamp
+}
+
 function currentState(): PersistedSessionState {
   const file = sessionStatePath()
   if (!cachedState || cachedPath !== file) {
@@ -158,7 +168,7 @@ export function patchSessionState(
   const sid = String(sessionID || "default")
   const state = currentState()
   const prev = state.sessions[sid] ?? { updatedAt: Date.now() }
-  const next: PersistedSession = { ...prev, ...patch, updatedAt: Date.now() }
+  const next: PersistedSession = { ...prev, ...patch, updatedAt: nextUpdatedAt() }
   if (patch.settings === undefined) {
     if (prev.settings) next.settings = prev.settings
     else delete next.settings

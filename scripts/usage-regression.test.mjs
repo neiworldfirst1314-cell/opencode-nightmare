@@ -722,6 +722,40 @@ async function main() {
     assert.match(joined2, /concurrency limit/)
   })
 
+  await test("auto-run intake is re-armed by each new user prompt until accept", async () => {
+    const hooks = {}
+    const host3 = {
+      session: {
+        generate: async () => ({ text: "{}" }),
+        context: async () => [],
+        hook: async (name, cb) => { hooks[name] = cb },
+      },
+      tool: { hook: async () => {}, transform: async () => {}, reload: async () => {} },
+      event: { subscribe: async function* () {} },
+      rpc: { register: async () => ({ dispose: async () => {} }) },
+    }
+    const b3 = await index.buildNightmare(host3, path.join(os.tmpdir(), "opencode", "nightmare-run-rearm"))
+    await index.attachSessionHooks(host3, b3)
+    assert.equal(b3.beginAutoRun("ses_rearm"), true)
+
+    // Turn 1 is a greeting: the intake is delivered once, then a later internal
+    // request in the SAME turn must not repeat it.
+    await hooks.prompt({ sessionID: "ses_rearm", prompt: { text: "你好" } })
+    const s1 = []
+    await hooks.context({ sessionID: "ses_rearm", agent: "orchestrator", system: s1 })
+    assert.match(s1.map((p) => p.text).join("\n"), /run_nightmare 接收提示/)
+    const s1b = []
+    await hooks.context({ sessionID: "ses_rearm", agent: "orchestrator", system: s1b })
+    assert.doesNotMatch(s1b.map((p) => p.text).join("\n"), /run_nightmare 接收提示/)
+
+    // Turn 2 is a NEW user prompt while the run is still `forked`: re-armed, so
+    // the real requirement still receives the accept guidance.
+    await hooks.prompt({ sessionID: "ses_rearm", prompt: { text: "帮我做个页面" } })
+    const s2 = []
+    await hooks.context({ sessionID: "ses_rearm", agent: "orchestrator", system: s2 })
+    assert.match(s2.map((p) => p.text).join("\n"), /run_nightmare 接收提示/)
+  })
+
   await test("global persona persists and is re-seeded on a fresh build", async () => {
     const b2 = await index.buildNightmare(
       {

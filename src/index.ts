@@ -770,6 +770,17 @@ export function setSessionDisabled(sessionID: string, disabled: boolean): boolea
 // once). Child sessions (parentID) are never auto-started.
 const autoRunPending = new Set<string>()
 
+/** Add `sid` to the pending-intake ring (dedupe + ≤50 FIFO). Local, no timers. */
+function addAutoRunPending(sid: string): void {
+  autoRunPending.delete(sid)
+  autoRunPending.add(sid)
+  while (autoRunPending.size > 50) {
+    const oldest = autoRunPending.values().next().value as string | undefined
+    if (oldest === undefined) break
+    autoRunPending.delete(oldest)
+  }
+}
+
 /** Real todo state for accept/compare/stale — the single source of truth. */
 export function runTodoStateOf(sessionID: string): RunTodoState | null {
   const sid = sessionID || "default"
@@ -792,13 +803,7 @@ export function beginAutoRun(cfg: NightmareConfig, sessionID: string): boolean {
   if (runBySession.has(sid)) return false
   try {
     touchCappedMap(runBySession, sid, openRun(sid, forkTodoSession(cfg, sid)))
-    autoRunPending.delete(sid)
-    autoRunPending.add(sid)
-    while (autoRunPending.size > 50) {
-      const oldest = autoRunPending.values().next().value as string | undefined
-      if (oldest === undefined) break
-      autoRunPending.delete(oldest)
-    }
+    addAutoRunPending(sid)
     return true
   } catch {
     return false
@@ -820,6 +825,23 @@ export function takeAutoRunPrompt(sessionID: string): string | null {
   } catch {
     return null
   }
+}
+
+/**
+ * Re-arm the one-shot accept prompt for a run that is still `forked`.
+ * The intake is delivered through the "context" hook and consumed on the first
+ * request of a turn — so a greeting as the first message would burn it before a
+ * real requirement arrives. Re-arming on every NEW user prompt while the run is
+ * still `forked` keeps the guidance available until `accept` moves the run to
+ * `working` (then it is a no-op). If a restart cleared the ledger there is no
+ * run, so nothing is re-armed and no stale runID is injected.
+ */
+export function rearmAutoRunPrompt(sessionID: string): void {
+  const sid = sessionID || "default"
+  if (isSessionDisabled(sid)) return
+  const run = runBySession.get(sid)
+  if (!run || run.stage !== "forked") return
+  addAutoRunPending(sid)
 }
 
 /** Drop the session's run ledger + pending injection (tools/switch use). */
@@ -2247,6 +2269,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     orchestratorAgent: () => (process.env.NIGHTMARE_ORCHESTRATOR_AGENT || "orchestrator").trim().toLowerCase(),
     beginAutoRun: (sid: string) => beginAutoRun(cfg, sid),
     takeAutoRunPrompt,
+    rearmAutoRunPrompt,
   }
 }
 
@@ -2279,6 +2302,7 @@ function toToolResult(out: unknown): { content: string } {
 export interface SessionHookTarget {
   isSessionDisabled(sessionID: string): boolean
   takeAutoRunPrompt(sessionID: string): string | null
+  rearmAutoRunPrompt(sessionID: string): void
   orchestratorAgent(): string
   orchestratorPersona(sessionID: string): string
   subagentConcurrency(sessionID: string): number
@@ -2287,8 +2311,8 @@ export interface SessionHookTarget {
 /**
  * Wire the host session hooks:
  *  - "prompt": only a fallback (visible suffix) when no "context" hook exists;
- *  - "context": one-shot run intake + orchestrator persona, both invisible to
- *    the user's visible message text.
+ *  - "context": re-armed run intake (while the run is still `forked`) +
+ *    orchestrator persona, both invisible to the user's visible message text.
  * Never throws: a missing/broken host hook must not break prompts.
  */
 export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget): Promise<void> {
@@ -2306,8 +2330,12 @@ export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget)
         const rec = isRecord(ev) ? ev : null
         const prompt = rec && isRecord(rec.prompt) ? rec.prompt as Record<string, unknown> : null
         const sid = rec && typeof rec.sessionID === "string" ? rec.sessionID : ""
-        if (!prompt || !sid || typeof prompt.text !== "string") return
+        if (!sid) return
         if (built.isSessionDisabled(sid)) return
+        // A new user message re-arms the intake while the run is still
+        // `forked`, so a greeting-first turn cannot burn the only prompt.
+        built.rearmAutoRunPrompt(sid)
+        if (!prompt || typeof prompt.text !== "string") return
         // Context hook is the invisible channel; only fall back to mutating the
         // visible prompt if that channel is unavailable.
         if (contextHookInstalled) return

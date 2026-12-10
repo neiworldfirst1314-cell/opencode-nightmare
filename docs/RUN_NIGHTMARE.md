@@ -201,8 +201,10 @@ tools.nightmare_run = createRunNightmareTool({
    `autoRunPending`（≤50 上限，FIFO 淘汰）。子会话（subagent）一律跳过。
 2. `ctx.session.hook("context")` → `takeAutoRunPrompt(sid)` 一次性消费：把
    `buildAcceptPrompt(runID)` 追加到**出站 system prompt**（`system.push`），用户可见的
-   `prompt.text` 保持原样（不刷屏）。仅当宿主没有 `context` hook 时，才降级为
-   `prompt.text` 末尾追加。宿主两者都无时只建台账、不注入（降级为手动 `/run_nightmare`）。
+   `prompt.text` 保持原样（不刷屏）。**只要 run 仍为 `forked`，每条新的用户消息都会经
+   `rearmAutoRunPrompt` 重新挂起**一次，所以首条问候不会把提示烧掉；`accept` 后（`working`）
+   自动停止。仅当宿主没有 `context` hook 时，才降级为 `prompt.text` 末尾追加。宿主两者都无时
+   只建台账、不注入（降级为手动 `/run_nightmare`）。
 3. 台账仍是内存态：重启清零、超 50 会话 LRU 淘汰；`autoRun` 关闭时 `session.created`
    不产生任何副作用。
 

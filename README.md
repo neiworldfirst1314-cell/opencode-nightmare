@@ -99,7 +99,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
   agent 名可用 `NIGHTMARE_ORCHESTRATOR_AGENT` 覆盖）。它**不同于**画像 `persona`
   （`nightmare_persona_*` 是用户画像，跟具体 agent 无关）。全局画像 `persona`
   会持久化到 `nightmare.config.json` 并在启动时回填，跨会话/重连共享。
-- 自动模式（`autoRun`，默认开）：`session.created` 时对 **root 会话**（有 `parentID` 的子会话一律跳过）自动建 `forked` run 台账；该会话首条请求把接收提示（`buildAcceptPrompt`）一次性追加到**出站 system prompt**，用户的可见消息文本保持原样。宿主缺 `context` hook 时才回退到 `prompt.text` 追加；两者都缺则只建台账、不注入。台账是内存态，重启清零。
+- 自动模式（`autoRun`，默认开）：`session.created` 时对 **root 会话**（有 `parentID` 的子会话一律跳过）自动建 `forked` run 台账；该会话在 run 仍为 `forked` 期间，每条**新的用户消息**都会把接收提示（`buildAcceptPrompt`）重新挂起一次并追加到**出站 system prompt**（`accept` 后停止，避免首条问候把提示烧掉），用户的可见消息文本保持原样。宿主缺 `context` hook 时才回退到 `prompt.text` 追加；两者都缺则只建台账、不注入。台账是内存态，重启清零。
 - 设置分层：**全局**设置（`/nightmare_settings_global` 或 `settings.set {scope:"global"}`）是持久化默认值，写入 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`），新会话继承、重连不回退；**会话内**设置（默认 `scope:"session"`，`/nightmare-settings`）只覆盖当前会话，持久化到 state 文件（`~/.local/state/opencode/nightmare/sessions.json`，可用 `NIGHTMARE_SESSION_STATE` 覆盖），不写 `nightmare.config.json`；其他/新会话仍用全局值，重启后本会话的覆盖仍在。`settings.get` 接受 `{sessionID, scope}` 返回对应快照；`settings.set` 回包含 `scope`/`sessionID`/`persisted`/`configPath`。
 - 子代理并发：`subagentConcurrency`（1..5，默认 5）是**同时运行**上限，不是总量上限；通过 orchestrator system prompt 注入，跑完一个槽位可继续开，任务内总子代理数不封顶。
 - 会话级开关：`nightmare_session_control {op:"disable"|"enable"|"status"}` 可关掉单个会话的插件（预算/上下文门、Mirror、自动注入、其他 `nightmare_*` 工具全部停用），**破坏性 denylist 仍强制**；TUI 侧栏也有对应开关（RPC `session.set`，状态来自 `status.get` 的 `disabled`）。开关状态持久化，重启不会再自己变回“开启”。
