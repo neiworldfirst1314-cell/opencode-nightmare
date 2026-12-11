@@ -1,10 +1,12 @@
 # opencode-nightmare
 
-轻量 OpenCode v2 插件：会话预算（soft 告警 / hard 阻断双轨）、上下文阈值（模型可见提示或强制 compact）、禁用工具门、只读仓库与 git 操作、quota 余额侧栏、assesser 验收→返工闭环与 testflight 测试、全局共享画像（mirror）。零运行时依赖、无常驻服务、无定时器，适合 4G 小内存机器。
+**English** | [简体中文](README.zh-CN.md)
 
-## 安装
+A lightweight OpenCode v2 plugin: per-session budget (dual-track soft warning / hard block), context thresholds (model-visible guidance or forced compact), a disabled-tools gate, read-only repo and git operations, a quota-balance sidebar, an assesser accept→rework loop plus testflight testing, and a globally shared profile (mirror). Zero runtime dependencies, no resident service, no timers — it runs comfortably on a 4 GB machine.
 
-要求：OpenCode v2.x + Node.js >= 18。插件是源码目录，**不需要 `npm install`、不需要 build**；OpenCode 直接加载 `src/index.ts` 与 `src/tui.tsx`。
+## Install
+
+Requirements: OpenCode v2.x + Node.js >= 18. The plugin is a source directory — **no `npm install`, no build step**; OpenCode loads `src/index.ts` and `src/tui.tsx` directly.
 
 ```bash
 git clone <repo-url> opencode-nightmare
@@ -12,30 +14,31 @@ cd opencode-nightmare
 node scripts/install.mjs
 ```
 
-`install.mjs` 会一次做完：
+`install.mjs` does all of the following in one run:
 
-- 把 `commands/*.md`、`agents/{assesser,testflight}.md` 链接到 `~/.config/opencode/{commands,agents}`
-  （Windows 无符号链接权限时自动复制，并打印 `copied (no symlink privilege)`）。
-- 备份并修改 `~/.config/opencode/opencode.json`，在 `plugins` 数组加入
-  `file:///绝对路径/opencode-nightmare/src`。保留已有插件与 `//` 注释；重复运行不会重复添加。
-- 打印配置路径、备份路径和重启提示。
+- Links `commands/*.md` and `agents/{assesser,testflight}.md` into `~/.config/opencode/{commands,agents}`
+  (falls back to copying when Windows lacks symlink privileges, printing `copied (no symlink privilege)`).
+- Backs up and edits `~/.config/opencode/opencode.json`, adding
+  `file:///absolute/path/opencode-nightmare/src` to the `plugins` array. Existing plugins and `//` comments
+  are preserved; re-running never adds a duplicate entry.
+- Prints the config path, the backup path, and a restart hint.
 
-常用参数：
+Common flags:
 
 ```bash
-node scripts/install.mjs --dry-run         # 只预览，不写盘
-node scripts/install.mjs --no-register     # 只装 commands/agents，不改 opencode.json
-node scripts/install.mjs --project         # 装到当前项目 .opencode/ + 项目根 opencode.json
-node scripts/install.mjs --force           # 覆盖用户/其他插件的同名 agent（默认跳过）
+node scripts/install.mjs --dry-run         # preview only, writes nothing
+node scripts/install.mjs --no-register     # install commands/agents only, leave opencode.json alone
+node scripts/install.mjs --project         # install into ./.opencode/ + the project-root opencode.json
+node scripts/install.mjs --force           # overwrite user/other-plugin agents with the same name (skipped by default)
 ```
 
-Windows 可直接用 PowerShell 薄包装：
+On Windows, use the thin PowerShell wrapper:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-手动注册（与安装器等价，把路径换成你的 clone 目录）：
+Manual registration (equivalent to the installer; point the path at your clone):
 
 ```json
 {
@@ -43,157 +46,198 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 }
 ```
 
-装完**重启 OpenCode / TUI** 让插件、命令和 TUI 组件重新加载。
+**Restart OpenCode / the TUI** after installing so the plugin, commands, and TUI component reload.
 
-> 需要 opencode v2.0.26（本机实测）与对应 `@opencode/plugin` 2.0.26：插件用 `Plugin.define({ id, setup })` 注册。
-> `file://` 必须指向含 `index.ts` 的目录（即 `.../opencode-nightmare/src`）；v2.0.26 只在该目录下找
-> `server` 或 `index`，不解析包根 `exports`（配包根会报 entrypoint not found），直接配单文件会被警告跳过。
+> Requires opencode v2.0.26 (verified locally) with the matching `@opencode/plugin` 2.0.26: the plugin registers via `Plugin.define({ id, setup })`.
+> `file://` must point at the directory containing `index.ts` (i.e. `.../opencode-nightmare/src`); v2.0.26 only looks for
+> `server` or `index` inside that directory and does not resolve the package-root `exports` (pointing at the package root
+> fails with "entrypoint not found"), while pointing at a single file is skipped with a warning.
 
-> 不需要 `plugin.json`；不需要 oh-my-opencode-slim。
+> No `plugin.json` needed; no oh-my-opencode-slim needed.
 >
-> 注册位置二选一（本机全局配置 `~/.config/opencode/opencode.json` 的
-> `plugins` 数组当前仅有 `oh-my-opencode-slim@3.0.5` 与
-> `@slkiser/opencode-quota@5.0.3`，**未含 nightmare**——如需全局生效，
-> 把上行 `file:///.../opencode-nightmare/src` 加进该数组；如仅本项目生效，
-> 加进项目根 `opencode.json` 的 `plugins` 数组即可）。
+> Registration is either/or (the local global config `~/.config/opencode/opencode.json` currently lists only
+> `oh-my-opencode-slim@3.0.5` and `@slkiser/opencode-quota@5.0.3` under `plugins` — **it does not include nightmare**).
+> For a global install, add the `file:///.../opencode-nightmare/src` line above to that array; for this project only,
+> add it to the project-root `opencode.json` `plugins` array instead.
 
-## 配置
+## Configuration
 
-复制示例并改名：
+Copy the example and rename it:
 
 ```bash
 cp opencode-nightmare/config.example.json ./nightmare.config.json
 ```
 
-或用环境变量：`NIGHTMARE_CONFIG=/path/to/json`，
-`NIGHTMARE_BUDGET_LIMIT=100000`，`NIGHTMARE_BUDGET_UNIT=tokens|usd`，
-`NIGHTMARE_DISABLED_TOOLS=question,webfetch`，
-`NIGHTMARE_PERMISSIONS_MODE=sandbox|full`（默认 `sandbox`，非法值回落 `sandbox`）。
+Or use environment variables: `NIGHTMARE_CONFIG=/path/to/json`,
+`NIGHTMARE_BUDGET_LIMIT=100000`, `NIGHTMARE_BUDGET_UNIT=tokens|usd`,
+`NIGHTMARE_DISABLED_TOOLS=question,webfetch`,
+`NIGHTMARE_PERMISSIONS_MODE=sandbox|full` (defaults to `sandbox`; invalid values fall back to `sandbox`).
 
-| 键 | 默认 | 说明 |
+| Key | Default | Description |
 |---|---|---|
-| `budget.soft/hard.{limit,unit}` | `soft 100000 tokens / hard 200000 tokens` | soft 超限仅 `warn` 参考（永不阻断）；hard 超限抛错终止一切（含 commit）；`hard>=soft` 同单位时自动钳制 |
-| `refineAfterAccept` | `false` | 验收无不足且预算充足时做一次 polish，否则直接通过 |
-| `maxFixRounds` | `2` | 验收返工最多轮次（`0..10`；`0` = 有缺陷也不返工）。超出后 assess 不再下发 fix，而是停止并如实上报；`NIGHTMARE_MAX_FIX_ROUNDS` 可覆盖；TUI 侧栏 `rework` 行 / `/nightmare-settings` 可按会话或全局修改 |
-| `context.warnAt/forceAt/action` | `0.7/0.9/ask` | 接近阈值时把提示注入**模型可见的 system context**（不改用户消息）。`warn` 档每档位只提示一次：收窄范围。`force` 档：`action:"compact"` → 插件直接调宿主 `session.compact`（真强制，失败则告诉模型让用户 `/compact`）；`action:"ask"` → 交给模型选（`/compact` 或只用很窄的范围把当前步骤做完再停），未行动前每轮重发。宿主没有 compact API 时只降级提示，不假装压缩 |
-| `disabledTools` | `["question"]` | 执行前拦截并说明原因；默认拦 `question`（无人值守时它会等待人工输入）。TUI 设置里是可勾选列表（`tools.list`，逐个切换/清空），也可在配置里直接增删；清空即全部放行 |
-| `permissions.mode` | `sandbox` | 全局权限开关：`sandbox`（默认，外部工具 advisory warn）/`full`（普通工具不拦截）；denylist 破坏性指令（`rm -rf /`、`mkfs`、`dd`、fork 炸弹、包管理器装/更、`/etc /boot /sys /proc` 写、`chmod -R 777 /` 等 13 项，见 `docs/PERMISSIONS.md`）在 `before` 门首行强制拒绝，`full` 也绕不过 |
-| `autoCommit` | `false` | 默认不提交；`true` 才注册自主提交工具，且不绕过预算/禁用 |
-| `profileAutoCollect` | `false` | 工具结果文本自动记入偏好片段缓冲（默认关，避免测试日志/命令输出污染 mirror；`NIGHTMARE_PROFILE_AUTOCOLLECT=1` 可开） |
-| `autoRun` | `true` | 新 root 会话自动建 run 台账，并将接收提示一次性注入出站 system prompt（用户可见文本不变；子会话跳过；`NIGHTMARE_AUTO_RUN=0` 可关） |
-| `subagentConcurrency` | `5` | 同时**运行**的子代理上限（1..5）；不是总量上限，槽位释放后可继续开。host/OMO 若限制更低，以更低者为准 |
-| `mirror.model` | 未设 | Mirror 专用模型 `providerID/modelID`；设置后用一个嵌套子会话执行（会话树可见），缺省继承会话模型、不建子会话 |
-| `orchestratorPersona` | `""` | 只注入 `orchestrator` agent 的 system prompt（`session.hook("context")`，出站生效、不写历史；≤4000 字，超限拒绝不截断） |
-| `repo.maxFiles/maxBytes/maxDepth` | `200/65536/5` | 扫描范围上限 |
+| `budget.soft/hard.{limit,unit}` | `soft 100000 tokens / hard 200000 tokens` | Exceeding `soft` only emits a `warn` for reference (never blocks); exceeding `hard` throws and halts everything (including commits); `hard` is auto-clamped up to `soft` when both use the same unit |
+| `refineAfterAccept` | `false` | Run one polish pass when acceptance finds nothing and the budget is sufficient; otherwise pass straight through |
+| `maxFixRounds` | `2` | Maximum rework rounds after a failed acceptance (`0..10`; `0` = never rework even with defects). Once exceeded, assess stops handing out fix tasks and reports it honestly; `NIGHTMARE_MAX_FIX_ROUNDS` overrides it; the TUI sidebar `rework` row / `/nightmare-settings` can change it per session or globally |
+| `context.warnAt/forceAt/action` | `0.7/0.9/ask` | Near the threshold, guidance is injected into the **model-visible system context** (the user's message text is untouched). `warn` tier: one notice per tier — narrow the scope. `force` tier: `action:"compact"` → the plugin calls the host's `session.compact` directly (truly forced; on failure it tells the model to have the user run `/compact`); `action:"ask"` → the model decides (`/compact` now, or finish the current step on a much narrower scope and stop), re-sent every turn until it acts. When the host has no compact API it only degrades to a notice and never pretends to compact |
+| `disabledTools` | `["question"]` | Blocked before execution with the reason given; `question` is blocked by default (it waits for human input, which never comes unattended). The TUI settings dialog shows a checkable list (`tools.list`, toggle/clear each) and the config can add/remove entries directly; clearing the list allows everything |
+| `permissions.mode` | `sandbox` | Global permission switch: `sandbox` (default — external tools get an advisory warn) / `full` (ordinary tools are not intercepted); the denylist of destructive commands (`rm -rf /`, `mkfs`, `dd`, fork bombs, package install/update, writes to `/etc /boot /sys /proc`, `chmod -R 777 /`, 13 entries in total — see `docs/PERMISSIONS.md`) is refused on the first line of the `before` gate, and `full` does not bypass it |
+| `autoCommit` | `false` | Never commits by default; `true` registers the autonomous commit tool, which still respects budget and disabled-tools rules |
+| `profileAutoCollect` | `false` | Auto-record tool-result text into the preference snippet buffer (off by default so test logs/command output cannot pollute mirror; `NIGHTMARE_PROFILE_AUTOCOLLECT=1` enables it) |
+| `autoRun` | `true` | New root sessions automatically open a run ledger, and the intake prompt is re-attached once to the outbound system prompt (visible user text unchanged; child sessions skipped; `NIGHTMARE_AUTO_RUN=0` disables it) |
+| `subagentConcurrency` | `5` | Cap on subagents **running at the same time** (1..5); it is not a total cap — freed slots can be reused. If the host/OMO enforces a lower limit, the lower value wins |
+| `mirror.model` | unset | Dedicated Mirror model `providerID/modelID`; when set, mirroring runs in a nested child session (visible in the session tree); when unset it inherits the session model and creates no child session |
+| `orchestratorPersona` | `""` | Injected only into the `orchestrator` agent's system prompt (`session.hook("context")`, outbound only, never written to history; ≤4000 chars, over-limit is refused rather than truncated) |
+| `repo.maxFiles/maxBytes/maxDepth` | `200/65536/5` | Scan limits |
 
-## 使用
+## Usage
 
-- 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar`（server 侧自定义只读工具，返回 settings/todo/tokens/compacts 四段 JSON 视图；**不是** TUI 原生侧栏，原生侧栏见 `src/tui.tsx`） / `nightmare_quota`（只读 quota 缓存：provider 余额/配额，无网络/无写入，见 `docs/QUOTA.md`） / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`；画像工具：`nightmare_persona_get/set` / `nightmare_prefs_get/append/merge` / `nightmare_profile_distill`（collect/pending/clear，超限拒绝+精简提示） / `nightmare_mirror`（画像总结 plan/apply，写经 setPersona/mergePrefs 受控回写）；写工具（需 `confirm:true` 显式授权 + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
-- 流程台账与时钟：`nightmare_run`（start/accept/compare/resume/report，纯数据台账；todo 清空时 run 内走 needs-assess，非 run 沿旧自动验收） / `nightmare_clock_set` / `nightmare_clock_get` / `nightmare_clock_clear`（`Date.now()` 存 deadline，查询时现算；覆盖写须 `confirm:true`；超时只报告，是否停由 budget/assess 门决定；进程重启清零）。
-- 提交策略：默认只有 `nightmare_commit_preview`（展示 `status`+`diffstat` 供人批准，不提交）；`autoCommit:true` 才出现 `nightmare_commit`。
-- 用量口径：预算与侧栏用宿主 `session.get` / `session.usage.updated` 的**累计快照**
-  （input+output+reasoning+cache.read+cache.write，与 quota 同口径）；`execute.after`
-  没有 token 字段，有 host 能力时不再用工具输出文本估算。旧宿主才回退 `est.`
-  （打一次警告），未知显示 `—` 而不是 0，且未知不触发 hard kill。详见 `docs/USAGE.md`。
-- `orchestratorPersona`（agent 人设提示词）只经 `session.hook("context")` 追加到
-  `orchestrator` agent 的 system prompt（出站生效、不写历史、不影响其他 agent；
-  agent 名可用 `NIGHTMARE_ORCHESTRATOR_AGENT` 覆盖）。它**不同于**画像 `persona`
-  （`nightmare_persona_*` 是用户画像，跟具体 agent 无关）。全局画像 `persona`
-  会持久化到 `nightmare.config.json` 并在启动时回填，跨会话/重连共享。
-- 自动模式（`autoRun`，默认开）：`session.created` 时对 **root 会话**（有 `parentID` 的子会话一律跳过）自动建 `forked` run 台账；该会话在 run 仍为 `forked` 期间，每条**新的用户消息**都会把接收提示（`buildAcceptPrompt`）重新挂起一次并追加到**出站 system prompt**（`accept` 后停止，避免首条问候把提示烧掉），用户的可见消息文本保持原样。宿主缺 `context` hook 时才回退到 `prompt.text` 追加；两者都缺则只建台账、不注入。台账是内存态，重启清零。
-- 设置分层：**全局**设置（`/nightmare_settings_global` 或 `settings.set {scope:"global"}`）是持久化默认值，写入 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`），新会话继承、重连不回退；**会话内**设置（默认 `scope:"session"`，`/nightmare-settings`）只覆盖当前会话，持久化到 state 文件（`~/.local/state/opencode/nightmare/sessions.json`，可用 `NIGHTMARE_SESSION_STATE` 覆盖），不写 `nightmare.config.json`；其他/新会话仍用全局值，重启后本会话的覆盖仍在。`settings.get` 接受 `{sessionID, scope}` 返回对应快照；`settings.set` 回包含 `scope`/`sessionID`/`persisted`/`configPath`。
-- 子代理并发：`subagentConcurrency`（1..5，默认 5）是**同时运行**上限，不是总量上限；通过 orchestrator system prompt 注入，跑完一个槽位可继续开，任务内总子代理数不封顶。
-- 会话级开关：`nightmare_session_control {op:"disable"|"enable"|"status"}` 可关掉单个会话的插件（预算/上下文门、Mirror、自动注入、其他 `nightmare_*` 工具全部停用），**破坏性 denylist 仍强制**；TUI 侧栏也有对应开关（RPC `session.set`，状态来自 `status.get` 的 `disabled`）。开关状态持久化，重启不会再自己变回“开启”。
-- `todoStore`（`list/add/update`，按调用方 session 桥接）为真实现；`setStatus` 清空列表时自动跑验收链（结论只记录，最多 fix 2 轮，不自启新 agent）。
-- 旧单轨配置 `{ budget: { unit, limit, onExceeded } }` 仅作兼容（非 canonical）：`limit`→soft+hard 同值；`onExceeded:"stop"` 保留 hard 阻断；其余值（含旧值 `confirm`，等价于 `warn`，只告警永不阻断——server 侧无 confirm 交互；TUI 设置对话框的 confirm 只用于设置变更）只走 soft 语义（hard 停放于不可达上限）。新配置请直接写双轨 `soft`/`hard`。
-- 禁用示例：`"disabledTools": ["question"]` 后调用 question 会直接返回 `nightmare: tool "question" is disabled…`。
-- 权限示例：`"permissions": { "mode": "full" }` 下普通工具静默放行，但 `rm -rf /` 等 denylist 仍抛错 `nightmare: destructive command refused by denylist…`（`full` 绕不过；完整 13 项见 `docs/PERMISSIONS.md`）。
-- 兼容：opencode v2.0.26 + omo 3.0.5 实地核对结论与协作路径见 `docs/COMPAT.md`；`nightmare_sidebar` 为自定义只读 JSON 视图（非 TUI 原生侧栏；原生侧栏由 `src/tui.tsx` 提供，两者独立）。
+- Read-only tools (ready out of the box): `nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar` (a server-side custom read-only tool returning a four-section JSON view of settings/todo/tokens/compacts; it is **not** the native TUI sidebar — see `src/tui.tsx` for that) / `nightmare_quota` (read-only quota cache: provider balance/quota, no network, no writes — see `docs/QUOTA.md`) / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`; acceptance and testing: `nightmare_assess` / `nightmare_testflight`; todo write tools: `nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`; profile tools: `nightmare_persona_get/set` / `nightmare_prefs_get/append/merge` / `nightmare_profile_distill` (collect/pending/clear, over-limit refused with a distill hint) / `nightmare_mirror` (profile summary plan/apply; writes go back through the controlled setPersona/mergePrefs path); write tools (require explicit `confirm:true` plus a private-repo check): `nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`.
+- Run ledger and clock: `nightmare_run` (start/accept/compare/resume/report — a pure data ledger; when the todo list clears, runs go through needs-assess while non-run sessions keep the old auto-acceptance path) / `nightmare_clock_set` / `nightmare_clock_get` / `nightmare_clock_clear` (stores a `Date.now()` deadline and computes the remainder on query; overwriting requires `confirm:true`; on expiry it only reports — whether to stop is decided by the budget/assess gates; cleared on process restart).
+- Commit policy: by default only `nightmare_commit_preview` exists (shows `status`+`diffstat` for human approval, never commits); `nightmare_commit` appears only with `autoCommit:true`.
+- Usage accounting: budget and sidebar use the host's **cumulative snapshot** from `session.get` / `session.usage.updated`
+  (input+output+reasoning+cache.read+cache.write, the same basis as quota); `execute.after` has no token fields, so
+  with host support it no longer estimates from tool output text. Only old hosts fall back to `est.` (with a one-time
+  warning); unknown values show `—` instead of 0, and unknown never triggers a hard kill. See `docs/USAGE.md`.
+- `orchestratorPersona` (the agent persona prompt) is appended only through `session.hook("context")` to the
+  `orchestrator` agent's system prompt (outbound only, never written to history, never affects other agents; the agent
+  name can be overridden with `NIGHTMARE_ORCHESTRATOR_AGENT`). It is **different from** the profile `persona`
+  (`nightmare_persona_*` is the user profile and is agent-independent). The global `persona` profile persists into
+  `nightmare.config.json` and is reloaded at startup, shared across sessions and reconnects.
+- Auto mode (`autoRun`, on by default): on `session.created`, a `forked` run ledger is opened for **root sessions**
+  (child sessions with a `parentID` are always skipped); while the run is still `forked`, every **new user message**
+  re-attaches the intake prompt (`buildAcceptPrompt`) once and appends it to the **outbound system prompt** (it stops
+  after `accept`, so a greeting does not burn it), while the visible user message text stays as-is. Only when the host
+  lacks the `context` hook does it fall back to appending via `prompt.text`; if both are missing it just opens the ledger
+  and injects nothing. The ledger is in-memory and resets on restart.
+- Settings layering: **global** settings (`/nightmare_settings_global` or `settings.set {scope:"global"}`) are the
+  persisted defaults, written to `NIGHTMARE_CONFIG` (or `<cwd>/nightmare.config.json` when unset); new sessions inherit
+  them and reconnects do not revert them. **Session** settings (default `scope:"session"`, `/nightmare-settings`) only
+  override the current session and persist to the state file (`~/.local/state/opencode/nightmare/sessions.json`,
+  overridable with `NIGHTMARE_SESSION_STATE`), never to `nightmare.config.json`; other/new sessions keep the global
+  values, and the session override survives a restart. `settings.get` takes `{sessionID, scope}` and returns the
+  matching snapshot; `settings.set` replies with `scope`/`sessionID`/`persisted`/`configPath`.
+- Subagent concurrency: `subagentConcurrency` (1..5, default 5) is a **simultaneous-run** cap, not a total cap; it is
+  injected through the orchestrator system prompt, a slot is reusable once a subagent finishes, and total subagents per
+  task are unlimited.
+- Session switch: `nightmare_session_control {op:"disable"|"enable"|"status"}` turns the plugin off for a single session
+  (budget/context gates, Mirror, auto-injection, and all other `nightmare_*` tools stop), while the **destructive denylist
+  stays enforced**; the TUI sidebar has the same switch (RPC `session.set`, state from `status.get`'s `disabled`). The
+  switch state persists, so a restart never silently flips it back to "on".
+- `todoStore` (`list/add/update`, bridged to the caller's session) is a real implementation; when `setStatus` clears the
+  list it runs the acceptance chain automatically (conclusions are recorded only, at most 2 fix rounds, and it never
+  spawns a new agent).
+- Legacy single-track config `{ budget: { unit, limit, onExceeded } }` is compatibility-only (not canonical): `limit`
+  maps to equal soft+hard; `onExceeded:"stop"` keeps the hard block; every other value (including the old `confirm`,
+  which equals `warn` — warn only, never blocks, since the server side has no confirm interaction; the TUI settings
+  dialog's confirm only covers settings changes) uses soft semantics (hard parked at an unreachable limit). New configs
+  should write the dual-track `soft`/`hard` directly.
+- Disabled example: with `"disabledTools": ["question"]`, calling question returns
+  `nightmare: tool "question" is disabled…` immediately.
+- Permission example: under `"permissions": { "mode": "full" }` ordinary tools pass silently, but
+  `rm -rf /` and the rest of the denylist still throw `nightmare: destructive command refused by denylist…` (`full` does
+  not bypass it; all 13 entries are in `docs/PERMISSIONS.md`).
+- Compatibility: findings from a hands-on check against opencode v2.0.26 + omo 3.0.5, and the collaboration path, are in
+  `docs/COMPAT.md`; `nightmare_sidebar` is a custom read-only JSON view (not the native TUI sidebar; the native sidebar
+  comes from `src/tui.tsx`, and the two are independent).
 
-## 终端 slash 命令与 TUI 原生侧栏
+## Terminal slash commands and the native TUI sidebar
 
-- TUI 原生侧栏由 `src/tui.tsx` 提供（TUI 插件 API：`Plugin.define({ id, setup })` +
-  `ui.slot({ append: "sidebar.content" })`）。宿主在终端宽度不足（约 <106 列）时会
-  **直接隐藏 42 列侧栏**；此时用 `/nightmare-status` 读取同一份只读文本快照作为 fallback。
-- `nightmare_sidebar` **仍是** server 侧自定义只读工具，返回 settings/todo/tokens/compacts
-  四段 JSON 视图；它不是 TUI 原生侧栏、不挂载 TUI、不推送、不常驻。原生侧栏（`src/tui.tsx`）
-  与 JSON 工具是两个独立能力，文档中不要混称。
-- TUI slash（`context.keymap.layer`，同时进命令面板）：
-  - `/nightmare-settings`：编辑**当前会话**的 permissions.mode、budget soft/hard、
-    context warn/force/action、mirror target、refineAfterAccept、maxFixRounds 等；默认 `scope:"session"`，
-    只影响当前会话、不写配置文件，其他/新会话仍用全局值。
-  - `/nightmare_settings_global`（别名 `/nightmare-settings-global`）：编辑**全局默认值**，
-    持久化写入 `NIGHTMARE_CONFIG`；新会话继承，当前会话没有自己的覆盖时也立即跟随。
-  - 两种设置都走 server RPC `settings.set`，必须由服务器返回 `applied` 且返回/重读快照确认后才报告成功；
-    clamp、拒绝、RPC 失败显示 warning/error，不假装已应用；RPC 不可用时侧栏显示
-    `unavailable`，设置不可编辑。
-  - `/nightmare_stop`（别名 `/nightmare-stop`）：停止当前会话的 nightmare（RPC `session.set {disabled:true}`），
-    预算/上下文门、Mirror、自动注入与其他 `nightmare_*` 工具全部停用，破坏性 denylist 仍强制；`/nightmare-on` 恢复。
-  - `/budget-refresh`：清空**当前会话的预算消耗值**和 hard kill 标记，soft/hard 设定值不变；用 baseline 抵消 host 累计 token，所以刷新后不会立刻再次触发 hard。hard 被锁时也可用（RPC `budget.reset` 不经过预算门）。
-  - `/nightmare-status`：当前会话的只读文本快照（侧栏隐藏时尤其有用）。
-  - `/nightmare_quota`：读取 `@slkiser/opencode-quota` 的本地缓存，展示 provider 余额/配额；
-    无网络、无写入，显示真实缓存年龄（>6h 标 stale），空缓存如实提示。
-  - `/nightmare-about`：配置/安全说明（RPC 不可用也可打开）。
-  - 侧栏 `plugin` 行：一键切换本会话插件开关（RPC `session.set`，server 确认后才翻转）。
-    关闭后侧栏显示 `plugin off · denylist still enforced`，其他 `nightmare_*` 工具被拒。
-  - `/nightmare-off`、`/nightmare-on`：同一开关的快捷键（只调 `session.set`，不调模型）。
-- `/nightmare_session <off|on|status>`（`commands/nightmare_session.md`）是 server 侧
-  canonical 开关命令：调用 `nightmare_session_control`，`off` 时**恢复用户原始配置**
-  （不注入人设、不用 Mirror 专用模型、丢弃 run 台账与待注入提示），等同原生 OpenCode；
-  不写任何配置文件，denylist 仍强制。
-  - `nightmare.runflow` 仅命令面板入口、无 slash，避免遮蔽 canonical `/run_nightmare`。
-- `/run_nightmare` 仍是 Markdown 命令文件 `commands/run_nightmare.md` 的定义
-  （frontmatter `description` + 正文接收提示，与 `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt`
-  同语义）。安装（不装包、不起实例，幂等可重跑）：
-
-```bash
-node scripts/install.mjs                    # 跨平台（推荐）：链接 commands/agents + 注册插件到 opencode.json
-node scripts/install.mjs --no-register      # 只装命令/agent，不改 opencode.json
-node scripts/install.mjs --project          # 项目级 → 当前目录 .opencode/ + 项目根 opencode.json
-node scripts/install.mjs --dry-run          # 只预览不写盘
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1   # Windows 包装
-ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（不启动进程）
-```
-
-安装器会先备份 `opencode.json`（`opencode.json.bak.<timestamp>`），保留已有插件和注释；只替换自己的软链/同内容副本，用户或 OMO 拥有的同名文件默认跳过，`--force` 才覆盖。`install-commands.sh` 是仅链接文件的旧入口，不注册插件。
-
-## 终端 TUI 侧栏实现（`src/tui.tsx`，独立 `./tui` 部分）
-
-- server 工具仍是 `.`（`src/index.ts`）；TUI 侧栏是独立 `./tui` 部分
-  （`src/tui.tsx`，`import { Plugin } from "@opencode/plugin/tui"`）。OpenCode v2.0.26
-  经**无 package exports 的 `src` 目录**发现 `index.ts` 与 `tui.tsx`（`exports` 映射
-  仅作说明，宿主不解析它）；`tsc --noEmit` 覆盖 `src/**/*.tsx`。
-- 侧栏数据只来自 server RPC：`status.get`（budget/usage/context/clock/todo/mirror/disabled）、
-  `settings.get`（`{sessionID, scope}` 快照）、`settings.set`（`scope:"session"|"global"` 写入）、
-  `session.set`（本会话插件开关）、`clock.clear`（清除 deadline）、`quota.get`（只读余额/配额缓存）。
-  `quota.get {json:true}` 返回结构化 `{ ok, state }`，侧栏渲染为 `QUOTA / BALANCE` 段：
-  每 provider 一行（主指标 + 真实缓存年龄，>6h 追加 `stale` 并转警告色），最多 3 行
-  （compact 2 行），超出折叠为 `+N more providers`；无缓存/空缓存/无字段分别显示
-  `missing · run /quota` / `empty · run /quota` / `no values`，**从不补零**；点击行打开完整文本报告。
-  plugin 增量 usage 标 `est.`（compact 为 `~`），host 累计缺失显示 `host —`；没有本地
-  默认值，不编造数字。长文本按布局截断；session id 只显示末 4 位；RPC 错误折叠并 redact
-  明显凭证；不渲染 transcript、工具输出或完整路径。
-- 会话设置：`settings.set` 默认 `scope:"session"`，只写本会话覆盖，持久化到 state 文件
-  （`~/.local/state/opencode/nightmare/sessions.json`，`NIGHTMARE_SESSION_STATE` 可覆盖；LRU 100 会话），
-  **不写配置文件**，其他/新会话不受影响，重启后本会话覆盖仍在。全局设置：`scope:"global"` 先改内存，
-  再把变更子集合并写回 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`，保留未知键）；
-  重连由 `loadConfig` 读回，不再回退出厂值。回包含 `scope`/`sessionID`/`persisted`/`configPath`，
-  失败时 `persistError` 如实上报。TUI 仍不直接写 `opencode.json`/配置文件；无法连接 RPC 时，
-  设置显示/编辑均为 unavailable。
-- Mirror 仍为 server-side 自动运行（`session.execution.succeeded` 后同会话 generate，
-  见 `docs/MIRROR.md §5`）；TUI 只展示状态与 target，绝不触发、生成、解析或回写。
-- 无定时器/轮询：挂载、切会话、typed `context.data.on` 事件与显式 refresh 触发读取；
-  侧栏缓存为 `storage.memory`（≤32 会话），不持久化。
-
-## 验证
+- The native TUI sidebar comes from `src/tui.tsx` (TUI plugin API: `Plugin.define({ id, setup })` +
+  `ui.slot({ append: "sidebar.content" })`). When the terminal is too narrow (roughly <106 columns) the host
+  **hides the 42-column sidebar outright**; in that case use `/nightmare-status` to read the same read-only text
+  snapshot as a fallback.
+- `nightmare_sidebar` is **still** a server-side custom read-only tool returning a four-section JSON view of
+  settings/todo/tokens/compacts; it is not the native TUI sidebar, mounts no TUI, pushes nothing, and never stays
+  resident. The native sidebar (`src/tui.tsx`) and the JSON tool are two independent capabilities — do not conflate them
+  in docs.
+- TUI slash commands (`context.keymap.layer`, also in the command palette):
+  - `/nightmare-settings`: edit the **current session's** permissions.mode, budget soft/hard,
+    context warn/force/action, mirror target, refineAfterAccept, maxFixRounds, etc.; defaults to `scope:"session"`,
+    affecting only the current session without touching the config file, while other/new sessions keep the global values.
+  - `/nightmare_settings_global` (alias `/nightmare-settings-global`): edit the **global defaults**, persisted to
+    `NIGHTMARE_CONFIG`; new sessions inherit them, and the current session follows immediately when it has no override.
+  - Both go through the server RPC `settings.set` and must get `applied` back plus a returned/re-read snapshot before
+    reporting success; clamps, rejections, and RPC failures surface as warning/error and are never reported as applied.
+    When RPC is unavailable the sidebar shows `unavailable` and settings are not editable.
+  - `/nightmare_stop` (alias `/nightmare-stop`): stop nightmare for the current session (RPC `session.set {disabled:true}`);
+    budget/context gates, Mirror, auto-injection, and other `nightmare_*` tools all stop, while the destructive denylist
+    stays enforced. `/nightmare-on` restores it.
+  - `/budget-refresh`: clear the **current session's budget consumption** and the hard-kill flag, keeping the soft/hard
+    values; a baseline offsets the host's cumulative tokens, so it does not immediately re-trigger hard. Usable even when
+    hard is locked (RPC `budget.reset` bypasses the budget gate).
+  - `/nightmare-status`: a read-only text snapshot of the current session (especially useful when the sidebar is hidden).
+  - `/nightmare_quota`: read `@slkiser/opencode-quota`'s local cache and show provider balance/quota; no network, no writes,
+    shows the true cache age (marked stale beyond 6h), and honestly reports an empty cache.
+  - `/nightmare-about`: config/security notes (opens even when RPC is unavailable).
+  - Sidebar `plugin` row: one-click switch for this session (RPC `session.set`, flipped only after the server confirms).
+    When off, the sidebar shows `plugin off · denylist still enforced` and other `nightmare_*` tools are refused.
+  - `/nightmare-off`, `/nightmare-on`: keybinds for the same switch (they call only `session.set`, never the model).
+- `/nightmare_session <off|on|status>` (`commands/nightmare_session.md`) is the server-side canonical switch command: it
+  calls `nightmare_session_control`, and on `off` **restores the user's original config** (no persona injection, no
+  dedicated Mirror model, run ledger and pending injections dropped) — equivalent to vanilla OpenCode; it writes no config
+  file, and the denylist stays enforced.
+  - `nightmare.runflow` has a command-palette entry only, no slash, so it cannot shadow the canonical `/run_nightmare`.
+- `/run_nightmare` is still defined by the Markdown command file `commands/run_nightmare.md`
+  (frontmatter `description` + intake prompt body, same semantics as `docs/RUN_NIGHTMARE.md §4 buildAcceptPrompt`).
+  Install (no package install, no instance start, idempotent and re-runnable):
 
 ```bash
-cd opencode-nightmare && npm run typecheck     # 覆盖 src/**/*.ts 与 src/**/*.tsx
-node scripts/quota-regression.test.mjs          # 只读 quota 缓存解析
-node scripts/session-state-regression.test.mjs  # 会话覆盖/开关/baseline 持久化
-node scripts/install-regression.test.mjs        # 安装器注册/备份/幂等/项目级
-node -e "import('./src/index.ts')"             # 由 opencode 侧 ts-loader 加载（裸 node 不直接跑 ts）
+node scripts/install.mjs                    # cross-platform (recommended): link commands/agents + register the plugin in opencode.json
+node scripts/install.mjs --no-register      # commands/agents only, leave opencode.json alone
+node scripts/install.mjs --project          # project level → ./.opencode/ + the project-root opencode.json
+node scripts/install.mjs --dry-run          # preview only, write nothing
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1   # Windows wrapper
+ls -la ~/.config/opencode/{commands,agents} # read-only check of host discovery (starts no process)
 ```
-实际以宿主加载为准：在 OpenCode 中打开项目，确认 7+1 个 `nightmare_*` 工具可见、超预算/禁用行为符合 DESIGN.md 矩阵。
 
-- TUI 侧栏的真实终端视觉未在本环境验证（Node 无 OpenTUI native FFI、无 Bun，未启动宿主）；已完成 `npm run typecheck` + mocked lifecycle/设置确认检查。建议在 OpenCode 内人工核对 42 列侧栏布局、窄终端（<106 列）隐藏、以及 `/nightmare-status` fallback。
+The installer first backs up `opencode.json` (`opencode.json.bak.<timestamp>`) and preserves existing plugins and
+comments; it only replaces its own symlinks/copies with identical content, skips same-named files owned by the user or
+OMO by default, and overwrites them only with `--force`. `install-commands.sh` is the old file-linking-only entry point
+and does not register the plugin.
+
+## Terminal TUI sidebar implementation (`src/tui.tsx`, a separate `./tui` export)
+
+- The server tools remain `.` (`src/index.ts`); the TUI sidebar is a separate `./tui` export
+  (`src/tui.tsx`, `import { Plugin } from "@opencode/plugin/tui"`). OpenCode v2.0.26 discovers `index.ts` and `tui.tsx`
+  through the **`src` directory with no package `exports`** (the `exports` mapping is documentation only; the host does
+  not resolve it); `tsc --noEmit` covers `src/**/*.tsx`.
+- Sidebar data comes only from server RPC: `status.get` (budget/usage/context/clock/todo/mirror/disabled),
+  `settings.get` (`{sessionID, scope}` snapshot), `settings.set` (writes `scope:"session"|"global"`), `session.set`
+  (this session's plugin switch), `clock.clear` (clears the deadline), `quota.get` (read-only balance/quota cache).
+  `quota.get {json:true}` returns a structured `{ ok, state }`, which the sidebar renders as a `QUOTA / BALANCE` section:
+  one row per provider (primary metric + true cache age, with `stale` appended beyond 6h and a warning color), at most 3
+  rows (2 when compact), anything beyond collapsed into `+N more providers`; no cache / empty cache / missing fields show
+  `missing · run /quota` / `empty · run /quota` / `no values` respectively, and it **never zero-fills**; clicking a row
+  opens the full text report. Plugin delta usage is marked `est.` (compact shows `~`), and a missing host cumulative shows
+  `host —`; there are no local defaults and no invented numbers. Long text is truncated by layout; the session id shows
+  only the last 4 characters; RPC errors are collapsed and obvious credentials redacted; it never renders the transcript,
+  tool output, or full paths.
+- Session settings: `settings.set` defaults to `scope:"session"`, writes only this session's override, persists to the
+  state file (`~/.local/state/opencode/nightmare/sessions.json`, overridable with `NIGHTMARE_SESSION_STATE`; LRU of 100
+  sessions), **never writes the config file**, does not affect other/new sessions, and the override survives a restart.
+  Global settings: `scope:"global"` changes memory first, then merges the changed subset back into `NIGHTMARE_CONFIG`
+  (or `<cwd>/nightmare.config.json` when unset, preserving unknown keys); reconnects read it back via `loadConfig` and no
+  longer fall back to factory values. It replies with `scope`/`sessionID`/`persisted`/`configPath`, reporting
+  `persistError` honestly on failure. The TUI still never writes `opencode.json` or the config file directly; when RPC
+  cannot connect, settings are unavailable for both display and editing.
+- Mirror remains a server-side automatic run (after `session.execution.succeeded`, generate in the same session — see
+  `docs/MIRROR.md §5`); the TUI only shows state and target and never triggers, generates, parses, or writes back.
+- No timers/polling: mounting, switching sessions, typed `context.data.on` events, and explicit refreshes trigger reads;
+  the sidebar cache is `storage.memory` (≤32 sessions) and is never persisted.
+
+## Verification
+
+```bash
+cd opencode-nightmare && npm run typecheck     # covers src/**/*.ts and src/**/*.tsx
+node scripts/quota-regression.test.mjs          # read-only quota cache parsing
+node scripts/session-state-regression.test.mjs  # session override/switch/baseline persistence
+node scripts/install-regression.test.mjs        # installer registration/backup/idempotency/project level
+node -e "import('./src/index.ts')"             # loaded by opencode's ts-loader (bare node cannot run ts directly)
+```
+The host is the source of truth: open the project in OpenCode and confirm the 7+1 `nightmare_*` tools are visible and
+that over-budget/disabled behaviour matches the DESIGN.md matrix.
+
+- The real terminal look of the TUI sidebar has not been verified in this environment (Node has no OpenTUI native FFI and
+  no Bun, and the host was not started); `npm run typecheck` plus mocked lifecycle/settings checks are done. Manual
+  verification inside OpenCode is recommended for the 42-column sidebar layout, the narrow-terminal (<106 columns) hiding,
+  and the `/nightmare-status` fallback.
