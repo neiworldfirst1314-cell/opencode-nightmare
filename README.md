@@ -1,6 +1,6 @@
 # opencode-nightmare
 
-轻量 OpenCode v2 插件：会话预算、自判上下文阈值、禁用工具门、只读仓库最小集。零运行时依赖，无常驻服务，适合 4G 小机器。
+轻量 OpenCode v2 插件：会话预算（soft 告警 / hard 阻断双轨）、上下文阈值（模型可见提示或强制 compact）、禁用工具门、只读仓库与 git 操作、quota 余额侧栏、assesser 验收→返工闭环与 testflight 测试、全局共享画像（mirror）。零运行时依赖、无常驻服务、无定时器，适合 4G 小内存机器。
 
 ## 安装
 
