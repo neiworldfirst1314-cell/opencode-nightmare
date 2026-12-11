@@ -95,9 +95,16 @@ if (defaultTodoStore.isCleared(sessionID)) {
 
 ```ts
 const snap = defaultTodoStore.snapshot(sessionID); // before fork
-defaultTodoStore.restore(snap);                     // on rollback
+defaultTodoStore.restore(snap);                     // on rollback (snapshot !== null)
+defaultTodoStore.delete(sessionID);                 // rollback when the fork had NO list
 defaultTodoStore.close(sessionID);                  // goal finished
 ```
+
+`snapshot()` returns `null` when the session has no list yet, so a fork taken
+before `createList` (that is exactly what `nightmare_todo_create` does) is a
+"no list" snapshot. Rolling that back must remove the list created afterwards —
+`rollbackTodoSession` calls `delete()` in that case and reports `restored:true`
+so "back to before the task" is real, not a silent no-op.
 
 ## Non-goals (explicitly out of this lane)
 

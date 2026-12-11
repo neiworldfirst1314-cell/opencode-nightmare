@@ -811,6 +811,59 @@ async function main() {
     assert.doesNotMatch(w2.map((p) => p.text).join("\n"), /Narrow the scope now/)
   })
 
+  await test("assesser rework ceiling follows settings RPC (global + per-session)", async () => {
+    const b = await index.buildNightmare(makeHost(true), INSTANCE)
+    const major = [{ id: "f1", severity: "major", detail: "boom" }]
+
+    const seeded = await b.tools.nightmare_assess.execute({ findings: major }, { sessionID: "ses_ceiling_a" })
+    assert.equal(seeded.fix?.maxRounds, 2, "factory default is 2")
+
+    const g = await b.rpcHandlers["settings.set"]({ scope: "global", maxFixRounds: 5 })
+    assert.equal(g.ok, true)
+    assert.ok(g.applied.includes("maxFixRounds"), JSON.stringify(g.applied))
+    const afterGlobal = await b.tools.nightmare_assess.execute({ findings: major }, { sessionID: "ses_ceiling_a" })
+    assert.equal(afterGlobal.fix?.maxRounds, 5, "dynamic tool must pick up the global change")
+
+    await b.rpcHandlers["settings.set"]({ scope: "session", sessionID: "ses_ceiling_b", maxFixRounds: 1 })
+    const sessionScoped = await b.tools.nightmare_assess.execute({ findings: major }, { sessionID: "ses_ceiling_b" })
+    const untouched = await b.tools.nightmare_assess.execute({ findings: major }, { sessionID: "ses_ceiling_c" })
+    assert.equal(sessionScoped.fix?.maxRounds, 1)
+    assert.equal(untouched.fix?.maxRounds, 5, "session override must not leak")
+
+    const atCeiling = await b.tools.nightmare_assess.execute(
+      { findings: major, fixRoundsUsed: 5 },
+      { sessionID: "ses_ceiling_a" },
+    )
+    assert.equal(atCeiling.fix, undefined, "no fix task once the ceiling is reached")
+    assert.match(atCeiling.note, /已达返工上限 5\/5/)
+
+    const zero = await b.rpcHandlers["settings.set"]({ scope: "session", sessionID: "ses_ceiling_d", maxFixRounds: 0 })
+    assert.ok(zero.applied.includes("maxFixRounds"))
+    const never = await b.tools.nightmare_assess.execute({ findings: major }, { sessionID: "ses_ceiling_d" })
+    assert.equal(never.fix, undefined)
+    assert.match(never.note, /0\/0/)
+
+    // Restore the shared config so later suites see the documented default.
+    await b.rpcHandlers["settings.set"]({ scope: "global", maxFixRounds: 2 })
+  })
+
+  await test("assesser stops without rework when the hard budget is exhausted", async () => {
+    const b = await index.buildNightmare(makeHost(true), INSTANCE)
+    usage.recordUsage("ses_ceiling_broke", 5, 0)
+    await b.rpcHandlers["settings.set"]({
+      scope: "session",
+      sessionID: "ses_ceiling_broke",
+      budgetSoft: { limit: 1, unit: "tokens" },
+      budgetHard: { limit: 1, unit: "tokens" },
+    })
+    const v = await b.tools.nightmare_assess.execute(
+      { findings: [{ id: "f", severity: "major", detail: "x" }] },
+      { sessionID: "ses_ceiling_broke" },
+    )
+    assert.equal(v.fix, undefined, "exhausted budget must not hand back a fix task")
+    assert.match(v.note, /预算不足/)
+  })
+
   await test("global persona persists and is re-seeded on a fresh build", async () => {
     const b2 = await index.buildNightmare(
       {

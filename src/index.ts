@@ -925,17 +925,29 @@ export function forkTodoSession(cfg: NightmareConfig, sessionID: string): Sessio
   return pipe
 }
 
-/** 回滚：只恢复 todo；usage 计数只增不减，config 快照仅记录、从不写回（见 note）。 */
+/** 回滚：恢复 todo；usage 计数只增不减，config 快照仅记录、从不写回（见 note）。 */
 export function rollbackTodoSession(sessionID: string): { restored: boolean; plan: RestorePlan | null; note: string } {
   const sid = sessionID || "default"
   const rec = forkBySession.get(sid)
   if (!rec) return { restored: false, plan: null, note: `nightmare todo rollback: no fork for session "${sid}" — nothing to restore.` }
-  if (rec.todo) defaultTodoStore.restore(rec.todo)
+  if (rec.todo) {
+    defaultTodoStore.restore(rec.todo)
+    return {
+      restored: true,
+      plan: restoreFork(rec.pipe),
+      note: `nightmare todo rollback: session "${sid}" todo restored from fork (${rec.pipe.takenAt}); config/usage NOT restored (usage counters only move forward, config snapshot is record-only).`,
+    }
+  }
+  // The fork was taken when the session had NO list (e.g. the snapshot
+  // nightmare_todo_create takes right before it builds the list). Honouring it
+  // means dropping the list that was created afterwards, instead of silently
+  // keeping it and claiming there was nothing to restore.
+  const dropped = defaultTodoStore.delete(sid)
   return {
-    restored: !!rec.todo,
+    restored: dropped,
     plan: restoreFork(rec.pipe),
-    note: rec.todo
-      ? `nightmare todo rollback: session "${sid}" todo restored from fork (${rec.pipe.takenAt}); config/usage NOT restored (usage counters only move forward, config snapshot is record-only).`
+    note: dropped
+      ? `nightmare todo rollback: session "${sid}" had no todo list at fork (${rec.pipe.takenAt}) — the list created after it was removed; config/usage never restored (record-only).`
       : `nightmare todo rollback: session "${sid}" had no todo list at fork — nothing to restore; config/usage never restored (record-only).`,
   }
 }
