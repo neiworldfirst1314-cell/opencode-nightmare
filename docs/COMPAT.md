@@ -53,7 +53,10 @@ nightmare_assess / nightmare_testflight（本插件 tools 表注册的工具）
 
 ## 4. 已知限制（缺口只记此处，不虚构宿主能力）
 
-- server 侧 `context.action` 达阈值无人工 confirm：缺失 API 时只降级提示；旧 `confirm`
+- server 侧 `context.action` 达阈值无人工 confirm 弹窗；但提示不再只写日志——
+  `warn`/`force` 档的说明会经 `session.hook("context")` 注入模型可见的 system
+  context（`action:"compact"` 成功时则直接调宿主 compact，不注入）。缺失 compact
+  API 或调用失败时降级为“请让用户 `/compact`”的模型提示。旧 `confirm`
   语义等价 `warn`（见 `docs/USAGE.md`）。TUI 的 `/nightmare-settings` 使用
   `dialog.confirm` 做设置变更确认，那是 TUI 设置流程，不等于 server context 的确认弹窗。
 - `nightmare_sidebar` 是**自定义只读工具返回的 JSON 视图**（settings/todo/tokens/

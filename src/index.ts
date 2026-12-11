@@ -1090,6 +1090,58 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   const dualProbe = (sid: string) => dualProbeVerdict(effectiveCfg(sid), sid)
   const sidOf = (ctx: { sessionID?: string }) => strArg(ctx.sessionID, "default")
 
+  // ---- context threshold guidance (model-visible channel) ----------------
+  // `tool.execute.before` is the only place the host reports a context ratio;
+  // remember the last reading per session so the "context" hook can tell the
+  // MODEL what to do. Nothing is inferred when no ratio was ever reported.
+  const contextRatioBySession = new Map<string, number>()
+  const contextWarnedBySession = new Set<string>()
+  const compactFailedBySession = new Set<string>()
+
+  /**
+   * Text for the model (invisible to the user's message) when the context
+   * ratio crosses a threshold.
+   * - warn: injected once per crossing, then stays quiet.
+   * - force + action:"compact": the host was compacted directly → no text.
+   * - force + action:"ask": the model chooses (compact now, or finish the
+   *   current step with a much narrower scope); re-sent until it acts.
+   * - force + host compact FAILED: tells the model to ask the user to /compact.
+   */
+  const contextGuidance = (sessionID: string): string | null => {
+    const sid = sessionID || "default"
+    const eff = effectiveCfg(sid)
+    if (compactFailedBySession.has(sid)) {
+      return (
+        "Nightmare: context is past the force threshold and the automatic compact call FAILED. " +
+        "Stop new exploration; ask the user to run /compact before continuing."
+      )
+    }
+    const ratio = contextRatioBySession.get(sid)
+    if (typeof ratio !== "number" || !Number.isFinite(ratio)) return null
+    const level = checkContext(eff, ratio)
+    if (level === "ok") {
+      contextWarnedBySession.delete(sid)
+      compactFailedBySession.delete(sid)
+      return null
+    }
+    const pct = Math.round(ratio * 100)
+    if (level === "warn") {
+      if (contextWarnedBySession.has(sid)) return null
+      contextWarnedBySession.add(sid)
+      return (
+        `Nightmare: context is at ${pct}% (warn threshold ${Math.round(eff.context.warnAt * 100)}%). ` +
+        "Narrow the scope now — prefer targeted reads/searches, and do not re-read what you already have."
+      )
+    }
+    if (eff.context.action === "compact") return null
+    return (
+      `Nightmare: context is at ${pct}%, past the force threshold ` +
+      `${Math.round(eff.context.forceAt * 100)}%. Choose now: run /compact to compact this conversation, ` +
+      "or finish the current step with a much narrower scope and stop. Do not start new exploration."
+    )
+  }
+
+
   // ---- dynamic tool defs (assess + mirror): rebuilt by settings.set so the
   // TUI overlay takes real effect on the registered tools (see
   // refreshDynamicTools). Factory snapshots are recreated, never mutated.
@@ -2234,15 +2286,32 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         // Context self-judgment near thresholds (ratio supplied by host when available)
         const ratio = Number(p.contextRatio ?? p.contextUsage ?? NaN)
         if (Number.isFinite(ratio)) {
+          // Remember the reading: the "context" hook turns it into guidance the
+          // model can actually act on (ratio is the only signal we get, and it
+          // arrives here, not in the hook).
+          contextRatioBySession.set(sessionID, ratio)
           const v = checkContext(eff, ratio)
           if (v === "force") {
             try {
               const note = await maybeCompact(host, eff, sessionID)
-              if (note.compacted) incCompact(sessionID) // success-only counting
-              console.warn(note.text)
-            } catch (e) { console.warn((e as Error).message) /* no incCompact on failure */ }
+              if (note.compacted) {
+                incCompact(sessionID) // success-only counting
+                compactFailedBySession.delete(sessionID)
+                console.warn(note.text)
+              } else {
+                // action:"ask" (or no host API): the model decides. The
+                // guidance text reaches it through the "context" hook.
+                console.warn(note.text)
+              }
+            } catch (e) {
+              // Host compact threw: tell the model to ask the user for /compact.
+              compactFailedBySession.add(sessionID)
+              console.warn((e as Error).message) /* no incCompact on failure */
+            }
           } else if (v === "warn") {
             console.warn(`nightmare: context ${(ratio * 100).toFixed(0)}% ≥ warnAt — consider narrowing scope.`)
+          } else {
+            compactFailedBySession.delete(sessionID)
           }
         }
       }
@@ -2305,6 +2374,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     isSessionDisabled,
     orchestratorPersona: (sid: string) => effectiveCfg(sid || "default").orchestratorPersona ?? "",
     subagentConcurrency: (sid: string) => effectiveCfg(sid || "default").subagentConcurrency,
+    contextGuidance,
     orchestratorAgent: () => (process.env.NIGHTMARE_ORCHESTRATOR_AGENT || "orchestrator").trim().toLowerCase(),
     beginAutoRun: (sid: string) => beginAutoRun(cfg, sid),
     takeAutoRunPrompt,
@@ -2342,6 +2412,8 @@ export interface SessionHookTarget {
   isSessionDisabled(sessionID: string): boolean
   takeAutoRunPrompt(sessionID: string): string | null
   rearmAutoRunPrompt(sessionID: string): void
+  /** Model-visible context-threshold guidance (null = nothing to say). */
+  contextGuidance(sessionID: string): string | null
   orchestratorAgent(): string
   orchestratorPersona(sessionID: string): string
   subagentConcurrency(sessionID: string): number
@@ -2397,6 +2469,11 @@ export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget)
         // stays exactly what they typed).
         const intake = built.takeAutoRunPrompt(sid)
         if (intake) system.push({ type: "text", text: intake })
+        // Context-threshold guidance reaches the MODEL, not the console. For
+        // action:"ask" this is what makes "let the model choose" real; for a
+        // failed forced compact it tells the model to ask for /compact.
+        const guidance = built.contextGuidance(sid)
+        if (guidance) system.push({ type: "text", text: guidance })
         const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : ""
         if (!agent || agent !== built.orchestratorAgent()) return
         const concurrency = built.subagentConcurrency(sid)

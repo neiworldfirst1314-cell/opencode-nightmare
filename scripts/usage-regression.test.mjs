@@ -756,6 +756,61 @@ async function main() {
     assert.match(s2.map((p) => p.text).join("\n"), /run_nightmare 接收提示/)
   })
 
+  await test("context guidance reaches the model via system context (ask = model chooses)", async () => {
+    const hooks = {}
+    const host4 = {
+      session: {
+        generate: async () => ({ text: "{}" }),
+        context: async () => [],
+        hook: async (name, cb) => { hooks[name] = cb },
+      },
+      tool: { hook: async () => {}, transform: async () => {}, reload: async () => {} },
+      event: { subscribe: async function* () {} },
+      rpc: { register: async () => ({ dispose: async () => {} }) },
+    }
+    const b4 = await index.buildNightmare(host4, path.join(os.tmpdir(), "opencode", "nightmare-ctx-guidance"))
+    await index.attachSessionHooks(host4, b4)
+
+    // Earlier suites rewrote the shared config file; pin this session's
+    // thresholds explicitly so the case is self-contained (action:"ask").
+    await b4.rpcHandlers["settings.set"]({
+      scope: "session",
+      sessionID: "ses_ctx",
+      context: { warnAt: 0.7, forceAt: 0.9, action: "ask" },
+    })
+    await b4.rpcHandlers["settings.set"]({
+      scope: "session",
+      sessionID: "ses_ctx2",
+      context: { warnAt: 0.7, forceAt: 0.9, action: "ask" },
+    })
+
+    // No ratio reported yet → nothing invented.
+    const s0 = []
+    await hooks.context({ sessionID: "ses_ctx", agent: "worker", system: s0 })
+    assert.equal(s0.length, 0)
+
+    // force tier with action:"ask" → the model is told to choose.
+    await b4.onEvent({
+      event: { type: "tool.execute.before", properties: { sessionID: "ses_ctx", tool: "read", contextRatio: 0.95 } },
+    })
+    const s1 = []
+    await hooks.context({ sessionID: "ses_ctx", agent: "worker", system: s1 })
+    const j1 = s1.map((p) => p.text).join("\n")
+    assert.match(j1, /past the force threshold/)
+    assert.match(j1, /run \/compact/)
+
+    // warn tier is injected once per crossing, then stays quiet.
+    await b4.onEvent({
+      event: { type: "tool.execute.before", properties: { sessionID: "ses_ctx2", tool: "read", contextRatio: 0.75 } },
+    })
+    const w1 = []
+    await hooks.context({ sessionID: "ses_ctx2", agent: "worker", system: w1 })
+    assert.match(w1.map((p) => p.text).join("\n"), /Narrow the scope now/)
+    const w2 = []
+    await hooks.context({ sessionID: "ses_ctx2", agent: "worker", system: w2 })
+    assert.doesNotMatch(w2.map((p) => p.text).join("\n"), /Narrow the scope now/)
+  })
+
   await test("global persona persists and is re-seeded on a fresh build", async () => {
     const b2 = await index.buildNightmare(
       {

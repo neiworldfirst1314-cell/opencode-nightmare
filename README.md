@@ -75,7 +75,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 | `budget.soft/hard.{limit,unit}` | `soft 100000 tokens / hard 200000 tokens` | soft 超限仅 `warn` 参考（永不阻断）；hard 超限抛错终止一切（含 commit）；`hard>=soft` 同单位时自动钳制 |
 | `refineAfterAccept` | `false` | 验收无不足且预算充足时做一次 polish，否则直接通过 |
 | `maxFixRounds` | `2` | 验收返工最多轮次（`0..10`；`0` = 有缺陷也不返工）。超出后 assess 不再下发 fix，而是停止并如实上报；`NIGHTMARE_MAX_FIX_ROUNDS` 可覆盖；TUI 侧栏 `rework` 行 / `/nightmare-settings` 可按会话或全局修改 |
-| `context.warnAt/forceAt/action` | `0.7/0.9/ask` | 接近阈值自判提示；达强制值 `action:compact` 且宿主有 `client.session.compact` 才调宿主 compact，缺失/失败时只记日志降级提示（server 侧 context 不转人工确认；TUI 设置对话框的 confirm 是另一条设置变更流程） |
+| `context.warnAt/forceAt/action` | `0.7/0.9/ask` | 接近阈值时把提示注入**模型可见的 system context**（不改用户消息）。`warn` 档每档位只提示一次：收窄范围。`force` 档：`action:"compact"` → 插件直接调宿主 `session.compact`（真强制，失败则告诉模型让用户 `/compact`）；`action:"ask"` → 交给模型选（`/compact` 或只用很窄的范围把当前步骤做完再停），未行动前每轮重发。宿主没有 compact API 时只降级提示，不假装压缩 |
 | `disabledTools` | `["question"]` | 执行前拦截并说明原因；默认拦 `question`（无人值守时它会等待人工输入）。TUI 设置里是可勾选列表（`tools.list`，逐个切换/清空），也可在配置里直接增删；清空即全部放行 |
 | `permissions.mode` | `sandbox` | 全局权限开关：`sandbox`（默认，外部工具 advisory warn）/`full`（普通工具不拦截）；denylist 破坏性指令（`rm -rf /`、`mkfs`、`dd`、fork 炸弹、包管理器装/更、`/etc /boot /sys /proc` 写、`chmod -R 777 /` 等 13 项，见 `docs/PERMISSIONS.md`）在 `before` 门首行强制拒绝，`full` 也绕不过 |
 | `autoCommit` | `false` | 默认不提交；`true` 才注册自主提交工具，且不绕过预算/禁用 |
