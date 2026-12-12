@@ -104,12 +104,18 @@ export function renderAgentsSection(
 /** Block matcher used to find a foreign section (OMO ships one in the prompt). */
 const AGENTS_BLOCK_RE = /<Agents>[\s\S]*?<\/Agents>/g
 
-function looksLikeAgentsBlock(text: string): boolean {
+/**
+ * A delegation line inside the block. OMO renders bare `@name — desc` lines
+ * (no bullet); other prompt templates use `- `name` — desc`. Accept both.
+ */
+const DELEGATION_LINE_RE = /^\s*(?:[-*]\s+)?[@`]/m
+
+export function looksLikeAgentsBlock(text: string): boolean {
   const match = text.match(AGENTS_BLOCK_RE)
   if (!match) return false
   // Guard against replacing an unrelated `<Agents>` mention: the block must
   // actually contain a delegation line (a bullet with an @name or backticked name).
-  return match.some((block) => /^\s*[-*]\s+[@`]/m.test(block))
+  return match.some((block) => DELEGATION_LINE_RE.test(block))
 }
 
 /**
@@ -123,7 +129,7 @@ export function replaceAgentsSection(text: string, section: string): string | nu
   let done = false
   const next = text.replace(AGENTS_BLOCK_RE, (block) => {
     if (done) return block
-    if (!/^\s*[-*]\s+[@`]/m.test(block)) return block
+    if (!DELEGATION_LINE_RE.test(block)) return block
     done = true
     return section
   })

@@ -123,6 +123,14 @@ async function main() {
     assert.match(next, /<Role>You are Orchestrator<\/Role>/)
   })
 
+  await test("replaceAgentsSection accepts OMO's bare @name lines (no bullet)", () => {
+    const bare = "<Agents>\n@explorer — recon\n@oracle — advice\n</Agents>"
+    const next = agentsMod.replaceAgentsSection(bare, "<Agents>\n- `explorer` — live\n</Agents>")
+    assert.ok(next)
+    assert.match(next, /`explorer` — live/)
+    assert.doesNotMatch(next, /@explorer/)
+  })
+
   await test("replaceAgentsSection ignores an unrelated <Agents> mention", () => {
     const text = "Use the <Agents> tag somewhere in prose."
     assert.equal(agentsMod.replaceAgentsSection(text, "<Agents>\n- `x`\n</Agents>"), null)

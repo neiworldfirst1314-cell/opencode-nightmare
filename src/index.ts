@@ -25,7 +25,7 @@ import {
   aggregateModelUsage,
 } from "./usage.js"
 import type { ModelUsageLine } from "./usage.js"
-import { injectAgentsSection, renderAgentsSection } from "./agents-injection.js"
+import { injectAgentsSection } from "./agents-injection.js"
 import type { AgentSummary } from "./agents-injection.js"
 import { subtreeUsage } from "./subtree-usage.js"
 import type { SessionUsageLike } from "./subtree-usage.js"
@@ -2706,7 +2706,24 @@ export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget)
           try {
             const agents = await built.hostAgents()
             if (agents.length > 0) {
-              injectAgentsSection(system, agents)
+              const self = typeof rec.agent === "string" ? rec.agent : undefined
+              const result = injectAgentsSection(system, agents, { self })
+              // Opt-in diagnostic: never prints prompt text, only what happened
+              // and which names were offered. Default off (no log noise).
+              if (process.env.NIGHTMARE_DEBUG_AGENTS === "1") {
+                const names = agents.map((a) => `${a.name}:${a.mode ?? "?"}${a.hidden ? ":hidden" : ""}`).join(",")
+                const shapes = system
+                  .map((part) => {
+                    const text =
+                      typeof part === "string" ? part : (part as { text?: unknown } | null)?.text
+                    return typeof text === "string" ? `${text.length}${text.includes("<Agents>") ? "+A" : ""}` : "?"
+                  })
+                  .join(",")
+                console.warn(
+                  `nightmare: agents injection ${result.replaced > 0 ? "replaced" : "appended"} self=${self ?? "-"} parts=[${shapes}] registry=${names}`,
+                )
+
+              }
             }
           } catch {
             /* registry unavailable → leave the prompt untouched */
