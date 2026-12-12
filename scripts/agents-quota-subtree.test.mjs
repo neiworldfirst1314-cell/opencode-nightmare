@@ -267,6 +267,21 @@ async function main() {
     assert.equal(quotaMod.normalizeUsagePayload("x", null, "t").ok, false)
   })
 
+  await test("normalizeUsagePayload never emits undefined keys (RPC JSON safety)", () => {
+    const provider = quotaMod.normalizeUsagePayload("x", {
+      remaining: 1,
+      subscription: { weekly_usage_usd: 5, weekly_limit_usd: 10 },
+      usage: { today: { total_tokens: 7 } },
+    }, "t")
+    // An explicit `undefined` property is not a JSON value; the RPC schema
+    // rejects the whole reply with "Expected JSON value at [live]".
+    assert.deepEqual(Object.keys(provider.weekly).sort(), ["limit", "used"])
+    assert.deepEqual(Object.keys(provider.today), ["tokens"])
+    assert.deepEqual(Object.keys(provider).sort(), ["fetchedAt", "ok", "providerId", "remaining", "today", "weekly"])
+    const encoded = JSON.parse(JSON.stringify(provider))
+    assert.equal(encoded.weekly.resetAt, undefined)
+  })
+
   await test("redactLiveError strips API keys and long tokens", () => {
     const redacted = quotaMod.redactLiveError("failed with sk-abcdef1234567890 and Bearer abcdefghijklmnopqrstuvwxyz")
     assert.doesNotMatch(redacted, /sk-abcdef1234567890/)

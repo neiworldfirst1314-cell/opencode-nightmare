@@ -131,27 +131,36 @@ export function normalizeUsagePayload(
   if (plan) provider.plan = plan
   if (rec.isValid === true || rec.isValid === false) provider.valid = rec.isValid
 
+  // Only assign fields that actually exist: an explicit `undefined` property
+  // is not a JSON value and the RPC schema rejects the whole reply
+  // ("Expected JSON value at [live]").
   if (sub) {
+    const weekly: QuotaLiveWindow = {}
     const weeklyUsed = finite(sub.weekly_usage_usd)
     const weeklyLimit = finite(sub.weekly_limit_usd)
     const weeklyReset = text(sub.weekly_window_start)
-    if (weeklyUsed !== undefined || weeklyLimit !== undefined || weeklyReset) {
-      provider.weekly = { used: weeklyUsed, limit: weeklyLimit, resetAt: weeklyReset }
-    }
+    if (weeklyUsed !== undefined) weekly.used = weeklyUsed
+    if (weeklyLimit !== undefined) weekly.limit = weeklyLimit
+    if (weeklyReset) weekly.resetAt = weeklyReset
+    if (Object.keys(weekly).length > 0) provider.weekly = weekly
+
+    const monthly: QuotaLiveWindow = {}
     const monthlyUsed = finite(sub.monthly_usage_usd)
     const monthlyLimit = finite(sub.monthly_limit_usd)
-    if (monthlyUsed !== undefined || monthlyLimit !== undefined) {
-      provider.monthly = { used: monthlyUsed, limit: monthlyLimit }
-    }
+    if (monthlyUsed !== undefined) monthly.used = monthlyUsed
+    if (monthlyLimit !== undefined) monthly.limit = monthlyLimit
+    if (Object.keys(monthly).length > 0) provider.monthly = monthly
   }
 
   if (today) {
+    const daily: QuotaLiveToday = {}
     const todayTokens = finite(today.total_tokens)
     const todayCost = finite(today.actual_cost) ?? finite(today.cost)
     const todayRequests = finite(today.requests)
-    if (todayTokens !== undefined || todayCost !== undefined || todayRequests !== undefined) {
-      provider.today = { tokens: todayTokens, cost: todayCost, requests: todayRequests }
-    }
+    if (todayTokens !== undefined) daily.tokens = todayTokens
+    if (todayCost !== undefined) daily.cost = todayCost
+    if (todayRequests !== undefined) daily.requests = todayRequests
+    if (Object.keys(daily).length > 0) provider.today = daily
   }
 
   if (provider.remaining === undefined && provider.balance === undefined && !provider.weekly && !provider.monthly && !provider.today) {
