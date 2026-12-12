@@ -118,7 +118,29 @@ const hostUsageBySession = new Map<string, HostUsageSnapshot>()
  * and LRU from the raw snapshots on purpose (a baseline must not evict usage).
  */
 const baselineBySession = new Map<string, UsageTotals>
+/**
+ * Delegated child-session consumption, summed by index.ts from the host's
+ * session tree (a subagent is its own session; the parent snapshot never
+ * includes it). Added on top of the parent's own authoritative read so the
+ * budget gate and the sidebar account for real spend, not just the root turn.
+ * Kept separate from the baseline: /budget-refresh clears the root's own
+ * consumption, not the children that already ran.
+ */
+const subtreeBySession = new Map<string, UsageTotals>()
 
+/** Replace the cached subtree totals for one session (index.ts refresh). */
+export function setSubtreeUsage(sessionID: string, tokens: number, usd: number): UsageTotals {
+  const id = normalizeSessionID(sessionID)
+  const v = { tokens: cleanAmount(Number(tokens)), usd: cleanAmount(Number(usd)) }
+  insertCapped(subtreeBySession, id, v)
+  return { ...v }
+}
+
+/** Current cached subtree totals (0/0 when never refreshed). */
+export function getSubtreeUsage(sessionID: string): UsageTotals {
+  const v = touch(subtreeBySession, normalizeSessionID(sessionID))
+  return v ? { ...v } : { tokens: 0, usd: 0 }
+}
 function touch<K, V>(m: Map<K, V>, key: K): V | undefined {
   const v = m.get(key)
   if (v !== undefined) {
@@ -329,12 +351,22 @@ export function getAuthoritativeUsage(sessionID: string): AuthoritativeUsage {
   const id = normalizeSessionID(sessionID)
   const raw = rawAuthoritativeUsage(id)
   const baseline = baselineBySession.get(id)
-  if (!baseline || raw.source === "none") return raw
+  const subtree = subtreeBySession.get(id)
+  const selfTokens = baseline ? Math.max(0, raw.tokens - baseline.tokens) : raw.tokens
+  const selfUsd = baseline ? Math.max(0, raw.usd - baseline.usd) : raw.usd
+  const childTokens = subtree?.tokens ?? 0
+  const childUsd = subtree?.usd ?? 0
+  if (childTokens === 0 && childUsd === 0) {
+    if (!baseline) return raw
+    return { tokens: selfTokens, usd: selfUsd, source: raw.source, known: raw.known }
+  }
+  // Delegated children are host sessions too: when the root reading is unknown
+  // but the subtree measured something, the combined total is measured.
   return {
-    tokens: Math.max(0, raw.tokens - baseline.tokens),
-    usd: Math.max(0, raw.usd - baseline.usd),
-    source: raw.source,
-    known: raw.known,
+    tokens: selfTokens + childTokens,
+    usd: selfUsd + childUsd,
+    source: raw.source === "none" ? "host" : raw.source,
+    known: raw.known || childTokens > 0 || childUsd > 0,
   }
 }
 

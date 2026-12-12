@@ -8,6 +8,7 @@ import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
 import { promises as fs } from "node:fs"
 import * as path from "node:path"
+import * as os from "node:os"
 import {
   extractUsageFromEvent,
   recordUsage,
@@ -17,11 +18,19 @@ import {
   recordHostUsage,
   getHostUsage,
   getAuthoritativeUsage,
+  getSubtreeUsage,
+  setSubtreeUsage,
   resetUsage,
   setUsageBaseline,
   aggregateModelUsage,
 } from "./usage.js"
 import type { ModelUsageLine } from "./usage.js"
+import { injectAgentsSection, renderAgentsSection } from "./agents-injection.js"
+import type { AgentSummary } from "./agents-injection.js"
+import { subtreeUsage } from "./subtree-usage.js"
+import type { SessionUsageLike } from "./subtree-usage.js"
+import { createLiveQuota, providersFromConfig } from "./quota-live.js"
+import type { LiveQuotaReader } from "./quota-live.js"
 import {
   clampDualBudget,
   checkSoft,
@@ -32,7 +41,7 @@ import {
   DEFAULT_HARD,
 } from "./budget.js"
 import type { BudgetTrack } from "./budget.js"
-import { loadSessionState, patchSessionState } from "./session-state.js"
+import { loadSessionState, patchSessionState, sessionStatePath } from "./session-state.js"
 import { defaultTodoStore, asLegacyTodoStore } from "./todo.js"
 import type { TodoSnapshot as TodoForkSnapshot } from "./todo.js"
 import {
@@ -71,7 +80,7 @@ import {
 import type { SessionFork, RestorePlan, RunRecord, RunTodoState } from "./agents/pipeline.js"
 import { createClockTools } from "./clock.js"
 import { createSidebarTool } from "./omo.js"
-import { createQuotaTool, readQuotaState, redactQuotaText, resolveQuotaStateDir } from "./quota.js"
+import { createQuotaTool, liveQuotaReport, readQuotaState, redactQuotaText, resolveQuotaStateDir } from "./quota.js"
 import {
   listBranches,
   createBranch,
@@ -153,6 +162,16 @@ export interface NightmareConfig {
    * 通过 `session.hook("context")` 在出站请求前追加，不改历史、不影响其他 agent。
    */
   orchestratorPersona: string
+  /**
+   * 用宿主实时 agent 注册表生成 `<Agents>` 段，并替换 OMO 硬编码的子代理清单
+   * （默认 true）。关掉后 nightmare 不再触碰该段，OMO 原文保留。
+   */
+  agentsInjection: boolean
+  /**
+   * 读取 provider `GET {baseURL}/usage` 显示余额/配额（默认 true）。
+   * 失败/无字段如实标注 unavailable，不补零、不伪造。
+   */
+  quotaLive: boolean
 }
 
 export const DEFAULT_CONFIG: NightmareConfig = {
@@ -166,6 +185,8 @@ export const DEFAULT_CONFIG: NightmareConfig = {
   subagentConcurrency: MAX_SUBAGENT_CONCURRENCY,
   maxFixRounds: MAX_FIX_ROUNDS,
   orchestratorPersona: "",
+  agentsInjection: true,
+  quotaLive: true,
   repo: { maxFiles: 200, maxBytes: 65_536, maxDepth: 5 },
 }
 
@@ -278,6 +299,10 @@ export async function loadConfig(explicit?: Partial<NightmareConfig>): Promise<N
     console.warn("nightmare: orchestratorPersona exceeds 4000 chars — refused (never truncated); persona injection disabled until fixed.")
     cfg.orchestratorPersona = ""
   }
+  // Feature switches: only an explicit `false` disables them (missing/invalid
+  // stays on, so an old config keeps the documented default).
+  cfg.agentsInjection = cfg.agentsInjection !== false
+  cfg.quotaLive = cfg.quotaLive !== false
   // Global shared persona (seeded into the persona layer at startup).
   if (typeof cfg.persona !== "string") {
     cfg.persona = ""
@@ -461,6 +486,109 @@ async function callSessionGet(host: unknown, id: string): Promise<unknown> {
     } catch (e) { lastErr = e }
   }
   throw lastErr instanceof Error ? lastErr : new Error("nightmare: host session.get failed in all shapes.")
+}
+
+type HostDomain = { list?: (a?: unknown) => Promise<unknown> } | undefined
+
+function pickDomain(host: unknown, name: "agent" | "session"): HostDomain {
+  const h = host as Record<string, { list?: (a?: unknown) => Promise<unknown> } | undefined> & {
+    client?: Record<string, { list?: (a?: unknown) => Promise<unknown> } | undefined>
+  }
+  return (h?.[name] ?? h?.client?.[name]) as HostDomain
+}
+
+/**
+ * Read the host's live agent registry as plain summaries.
+ * Falls back to [] (no injection) when the API is missing — never guesses.
+ */
+export async function listHostAgents(host: unknown): Promise<AgentSummary[]> {
+  const domain = pickDomain(host, "agent")
+  const fn = domain?.list
+  if (typeof fn !== "function") return []
+  try {
+    const raw = await fn.call(domain)
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as { data?: unknown[] } | null)?.data)
+        ? ((raw as { data: unknown[] }).data)
+        : []
+    const out: AgentSummary[] = []
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue
+      const rec = item as Record<string, unknown>
+      const name = typeof rec.name === "string" && rec.name ? rec.name : typeof rec.id === "string" ? rec.id : ""
+      if (!name) continue
+      out.push({
+        name,
+        description: typeof rec.description === "string" ? rec.description : undefined,
+        mode: typeof rec.mode === "string" ? rec.mode : undefined,
+        hidden: rec.hidden === true,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+/** Read the host session tree as plain rows (id/parentID/tokens/cost). */
+export async function listHostSessions(host: unknown): Promise<SessionUsageLike[]> {
+  const domain = pickDomain(host, "session")
+  const fn = domain?.list
+  if (typeof fn !== "function") return []
+  let raw: unknown
+  try {
+    raw = await fn.call(domain, { limit: 500 })
+  } catch {
+    try {
+      raw = await fn.call(domain)
+    } catch {
+      return []
+    }
+  }
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray((raw as { data?: unknown[] } | null)?.data)
+      ? ((raw as { data: unknown[] }).data)
+      : []
+  const out: SessionUsageLike[] = []
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue
+    const rec = item as Record<string, unknown>
+    if (typeof rec.id !== "string" || !rec.id) continue
+    out.push({
+      id: rec.id,
+      parentID: typeof rec.parentID === "string" ? rec.parentID : null,
+      tokens: (rec.tokens as SessionUsageLike["tokens"]) ?? null,
+      cost: typeof rec.cost === "number" ? rec.cost : null,
+    })
+  }
+  return out
+}
+
+/**
+ * Resolve provider targets for the live quota probe from the host config.
+ * First readable file wins: NIGHTMARE_OPENCODE_CONFIG, XDG config,
+ * ~/.config, then project-level files.
+ */
+export async function readOpencodeProviderTargets(): Promise<ReturnType<typeof providersFromConfig>> {
+  const candidates: string[] = []
+  const explicit = process.env.NIGHTMARE_OPENCODE_CONFIG?.trim()
+  if (explicit) candidates.push(path.resolve(explicit))
+  const xdg = process.env.XDG_CONFIG_HOME?.trim()
+  if (xdg) candidates.push(path.join(path.resolve(xdg), "opencode", "opencode.json"))
+  candidates.push(path.join(os.homedir(), ".config", "opencode", "opencode.json"))
+  candidates.push(path.join(process.cwd(), "opencode.json"))
+  candidates.push(path.join(process.cwd(), ".opencode", "opencode.json"))
+  for (const file of candidates) {
+    try {
+      const raw: unknown = JSON.parse(await fs.readFile(file, "utf8"))
+      return providersFromConfig(raw)
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return []
 }
 
 /** Try host compact; degrade to a prompt string when the host lacks the API or every shape fails. */
@@ -1013,6 +1141,53 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       ? { defaultTarget: mirrorTarget }
       : undefined,
   )
+  // ---- live quota (provider /usage) --------------------------------------
+  // Lazy: nothing is fetched until a reader (RPC/sidebar) asks. TTL 60s; the
+  // cache lives next to the session state so a restart keeps the last snapshot.
+  const liveQuota: LiveQuotaReader = createLiveQuota({
+    cacheFile: path.join(path.dirname(sessionStatePath()), "quota-live.json"),
+  })
+  const quotaTargetsLoaded = { at: 0 }
+  const refreshQuotaTargets = (force = false): void => {
+    if (Date.now() - quotaTargetsLoaded.at < 60_000 && !force) return
+    quotaTargetsLoaded.at = Date.now()
+    if (cfg.quotaLive === false) {
+      liveQuota.setTargets([])
+      return
+    }
+    void readOpencodeProviderTargets()
+      .then((targets) => liveQuota.setTargets(targets))
+      .catch(() => { /* no readable opencode.json → nothing to probe */ })
+  }
+  refreshQuotaTargets(true)
+
+  // ---- live agent registry (delegation targets) --------------------------
+  // The OMO prompt ships a hard-coded <Agents> list; we replace it with what
+  // the host actually exposes right now. Cached for 60s (registry is stable
+  // within a turn, and agent.list() is a real RPC).
+  let agentCache: { at: number; list: AgentSummary[] } | null = null
+  const hostAgents = async (): Promise<AgentSummary[]> => {
+    if (agentCache && Date.now() - agentCache.at < 60_000) return agentCache.list
+    const list = await listHostAgents(host)
+    agentCache = { at: Date.now(), list }
+    return list
+  }
+
+  // ---- delegated child-session usage ------------------------------------
+  // A subagent is its own session, so the parent's host snapshot never counts
+  // it. Sum the subtree and hand it to usage.ts, where the budget gate reads
+  // it. Throttled: one session.list per 15s per session unless forced.
+  const subtreeSyncedAt = new Map<string, number>()
+  const syncSubtreeUsage = async (sessionID: string, force = false): Promise<void> => {
+    const sid = sessionID || "default"
+    const last = subtreeSyncedAt.get(sid) ?? 0
+    if (!force && Date.now() - last < 15_000) return
+    subtreeSyncedAt.set(sid, Date.now())
+    const sessions = await listHostSessions(host)
+    if (sessions.length === 0) return
+    const totals = subtreeUsage(sid, sessions, { includeRoot: false })
+    setSubtreeUsage(sid, totals.tokens, totals.usd)
+  }
   // ---- settings scopes ---------------------------------------------------
   // Global config (cfg) is the persisted default every new session inherits.
   // In-session edits are an in-memory overlay for that session only: they
@@ -1171,7 +1346,18 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   const dynamicTools = buildDynamicTools()
   // Read-only quota/balance report from the @slkiser/opencode-quota cache.
   // No network, no writes, no credentials; exposed as a tool + RPC for the TUI.
-  const quotaTool = createQuotaTool()
+  const quotaToolBase = createQuotaTool()
+  // Every quota read carries the live provider probe too: "no cache" must not
+  // mean "no balance". The cache stays the fallback; the probe is additive.
+  const quotaTool = {
+    ...quotaToolBase,
+    execute: async (args: Record<string, unknown>) => {
+      const report = await quotaToolBase.execute(args)
+      let live = liveQuota.snapshot()
+      if (live.providers.length === 0) live = await liveQuota.refresh()
+      return `${report}\n\n${liveQuotaReport(live.providers, live.fetchedAt)}`
+    },
+  }
 
   // Server-side session host for Mirror (same-session generate, no child
   // sessions). Bound late against the live host object.
@@ -1764,7 +1950,13 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       if (rec.json === true) {
         try {
           const summary = readQuotaState(resolveQuotaStateDir())
-          return { ok: true, state: summary }
+          // Refresh targets cheaply (config may have changed) then read the
+          // lazy snapshot. First read with no cache waits once so the sidebar
+          // does not show an empty live section on a cold start.
+          refreshQuotaTargets()
+          let live = liveQuota.snapshot()
+          if (live.providers.length === 0) live = await liveQuota.refresh()
+          return { ok: true, state: summary, live }
         } catch (e) {
           return {
             ok: false,
@@ -1773,7 +1965,12 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         }
       }
       const report = await quotaTool.execute(rec)
-      return { ok: true, report }
+      // Append the live probe so the report dialog shows balance/quota even
+      // when the @slkiser/opencode-quota cache is missing.
+      let live = liveQuota.snapshot()
+      if (live.providers.length === 0) live = await liveQuota.refresh()
+      const liveText = liveQuotaReport(live.providers, live.fetchedAt)
+      return { ok: true, report: `${report}\n\n${liveText}` }
     },
     "mirror.trigger": async (input: unknown): Promise<unknown> => {
       const sid = isRecord(input) && typeof input.sessionID === "string" && input.sessionID ? input.sessionID : "default"
@@ -2281,6 +2478,14 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         } catch {
           /* unknown stays unknown */
         }
+        // Delegated child sessions are separate sessions: fold their tokens
+        // into this gate (throttled). Without this, a fan-out to subagents
+        // would leave the parent budget row flat while real spend grows.
+        try {
+          await syncSubtreeUsage(sessionID)
+        } catch {
+          /* subtree unavailable → gate stays on the parent-only reading */
+        }
         const hard = checkHard(eff.budget.hard, sessionID)
         if (hard.exceeded) {
           throw new Error(hard.text)
@@ -2379,6 +2584,9 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     mirrorHostOf,
     triggerMirror,
     syncHostUsage,
+    syncSubtreeUsage,
+    hostAgents,
+    agentsInjectionEnabled: () => cfg.agentsInjection !== false,
     collectModels,
     isMirrorChildSession: (sid: string) => mirrorChildSessions.has(sid),
     isSubagentSession: (sid: string) => subagentSessions.has(sid),
@@ -2429,6 +2637,10 @@ export interface SessionHookTarget {
   orchestratorAgent(): string
   orchestratorPersona(sessionID: string): string
   subagentConcurrency(sessionID: string): number
+  /** Live delegation targets from the host agent registry (cached). */
+  hostAgents(): Promise<AgentSummary[]>
+  /** False when the user turned the agents-section replacement off. */
+  agentsInjectionEnabled(): boolean
 }
 
 /**
@@ -2469,7 +2681,7 @@ export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget)
         /* injection must never break a prompt */
       }
     })
-    await sessionHook.call((ctx as { session: unknown }).session, "context", (ev: unknown) => {
+    await sessionHook.call((ctx as { session: unknown }).session, "context", async (ev: unknown) => {
       try {
         const rec = isRecord(ev) ? ev : null
         if (!rec) return
@@ -2486,6 +2698,20 @@ export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget)
         // failed forced compact it tells the model to ask for /compact.
         const guidance = built.contextGuidance(sid)
         if (guidance) system.push({ type: "text", text: guidance })
+        // Delegation targets: replace the host prompt's hard-coded <Agents>
+        // block (OMO ships one) with the live agent registry. When no block
+        // exists, append our own section so the model still knows what it can
+        // delegate to. Never injects into a session that turned it off.
+        if (built.agentsInjectionEnabled()) {
+          try {
+            const agents = await built.hostAgents()
+            if (agents.length > 0) {
+              injectAgentsSection(system, agents)
+            }
+          } catch {
+            /* registry unavailable → leave the prompt untouched */
+          }
+        }
         const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : ""
         if (!agent || agent !== built.orchestratorAgent()) return
         const concurrency = built.subagentConcurrency(sid)
@@ -2674,6 +2900,7 @@ export default Plugin.define({
             // Refresh the authoritative snapshot for the finished turn, then
             // let Mirror run (own generate noise guarded, no recursion).
             void built.syncHostUsage(sid, true).catch(() => { /* unknown stays unknown */ })
+            void built.syncSubtreeUsage(sid, true).catch(() => { /* subtree best-effort */ })
             void built.collectModels(sid, true).catch(() => { /* keep last good scan */ })
             // Subagent sessions are delegated tasks, not user profile evidence.
             if (built.isSubagentSession(sid)) continue

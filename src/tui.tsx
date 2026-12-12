@@ -46,7 +46,7 @@ import type { BoxRenderable, RGBA } from "@opentui/core"
 import type { Rpc } from "@opencode/plugin/rpc"
 import { createEffect, createSignal, onMount } from "solid-js"
 import type { CumulativeUsageSnapshot, SettingsSnapshot, StatusSnapshot } from "./settings-rpc.js"
-import { quotaSidebarRows } from "./quota-rows.js"
+import { liveQuotaRows, quotaSidebarRows } from "./quota-rows.js"
 
 // ---------------------------------------------------------------- local types
 
@@ -106,6 +106,22 @@ interface QuotaProviderView {
 interface QuotaStateView {
   exists: boolean
   providers: QuotaProviderView[]
+  /** Live provider /usage rows from `quota.get {json:true}` (server-probed). */
+  live?: QuotaLiveView[]
+}
+
+/** Structural subset of QuotaLiveProvider; numbers stay exact, nothing is invented. */
+interface QuotaLiveView {
+  providerId: string
+  ok: boolean
+  remaining?: number
+  balance?: number
+  unit?: string
+  plan?: string
+  weekly?: { used?: number; limit?: number }
+  monthly?: { used?: number; limit?: number }
+  today?: { cost?: number }
+  error?: string
 }
 interface QuotaCache {
   phase: Phase
@@ -471,10 +487,15 @@ function usageRowValue(
 ): string {
   const compacts = Math.round(snap?.usage.compacts ?? 0)
   if (host) {
-    const cost = fmtUsdPrecise(host.cost)
+    // Delegated subagents are separate sessions: the host snapshot covers the
+    // root only, so add the measured subtree (never a guess) to the display.
+    const subtree = snap?.subtree.tokens ?? 0
+    const total = host.total + subtree
+    const cost = fmtUsdPrecise(host.cost + (snap?.subtree.usd ?? 0))
+    const subNote = subtree > 0 ? ` (+${compactNumber(subtree)} sub)` : ""
     return compact
-      ? `h ${compactNumber(host.total)} · ${cost} · ${compacts}c`
-      : `host ${compactNumber(host.total)} tok · ${cost} · ${compacts}cmp`
+      ? `h ${compactNumber(total)}${subtree > 0 ? " +s" : ""} · ${cost} · ${compacts}c`
+      : `host ${compactNumber(total)} tok${subNote} · ${cost} · ${compacts}cmp`
   }
   if (snap?.usage.source === "estimate" && snap.usage.known) {
     const cost = fmtUsdPrecise(snap.usage.usd)
@@ -770,6 +791,9 @@ function parseStatusSnapshot(raw: unknown): StatusSnapshot | null {
   const compacts = finiteNonNegative(raw.usage.compacts)
   if (tokens === null || usd === null || compacts === null) return null
   const cumulative = parseCumulative(raw.cumulative)
+  // Delegated child-session spend (0/0 when the host did not report a tree).
+  const subtreeTokens = isRecord(raw.subtree) ? (finiteNonNegative(raw.subtree.tokens) ?? 0) : 0
+  const subtreeUsd = isRecord(raw.subtree) ? (finiteNonNegative(raw.subtree.usd) ?? 0) : 0
   const usageSource: "host" | "estimate" | "none" =
     raw.usage.source === "host" || raw.usage.source === "estimate" || raw.usage.source === "none"
       ? raw.usage.source
@@ -845,6 +869,7 @@ function parseStatusSnapshot(raw: unknown): StatusSnapshot | null {
     sessionID,
     usage: { tokens, usd, compacts, source: usageSource, known: usageKnown },
     cumulative,
+    subtree: { tokens: subtreeTokens, usd: subtreeUsd },
     budget: {
       soft: { limit: soft.limit, unit: soft.unit, used: soft.used, exceeded: soft.exceeded, source: soft.source, known: soft.known },
       hard: { limit: hard.limit, unit: hard.unit, used: hard.used, exceeded: hard.exceeded, source: hard.source, known: hard.known },
@@ -907,6 +932,41 @@ function parseQuotaState(raw: unknown): QuotaStateView | null {
     })
   }
   return { exists: raw.exists === true, providers }
+}
+
+/** Parse the live provider rows the server probed from `{baseURL}/usage`. */
+function parseLiveQuota(raw: unknown): QuotaLiveView[] {
+  if (!Array.isArray(raw)) return []
+  const num = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) ? value : undefined
+  const out: QuotaLiveView[] = []
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.providerId !== "string" || !item.providerId) continue
+    const view: QuotaLiveView = { providerId: item.providerId, ok: item.ok === true }
+    const remaining = num(item.remaining)
+    if (remaining !== undefined) view.remaining = remaining
+    const balance = num(item.balance)
+    if (balance !== undefined) view.balance = balance
+    if (typeof item.unit === "string" && item.unit) view.unit = item.unit
+    if (typeof item.plan === "string" && item.plan) view.plan = item.plan
+    if (isRecord(item.weekly)) {
+      const used = num(item.weekly.used)
+      const limit = num(item.weekly.limit)
+      if (used !== undefined || limit !== undefined) view.weekly = { used, limit }
+    }
+    if (isRecord(item.monthly)) {
+      const used = num(item.monthly.used)
+      const limit = num(item.monthly.limit)
+      if (used !== undefined || limit !== undefined) view.monthly = { used, limit }
+    }
+    if (isRecord(item.today)) {
+      const cost = num(item.today.cost)
+      if (cost !== undefined) view.today = { cost }
+    }
+    if (typeof item.error === "string" && item.error) view.error = item.error
+    out.push(view)
+  }
+  return out
 }
 
 /** Whether the server's final snapshot still carries the value we requested for `key`. */
@@ -1354,6 +1414,7 @@ function createRuntime(
           })
           return null
         }
+        if (isRecord(raw)) state.live = parseLiveQuota(raw.live)
         writeQuota({ phase: "ready", state, error: "", at: Date.now() })
         return state
       } catch (err) {
@@ -2685,7 +2746,7 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
           theme={th}
           label={c ? "use" : "usage"}
           labelWidth={c ? 5 : 9}
-          value={usageRowValue(hostUsage(), null, c)}
+          value={usageRowValue(hostUsage(), snapshot(), c)}
           valueColor={hostUsage() ? th.text : th.muted}
         />,
       )
@@ -2763,13 +2824,26 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
           theme={th}
           compact={c}
           label={c ? "QUOTA" : "QUOTA / BALANCE"}
-          hint={runtime.quotaState() ? "cache" : runtime.quotaError() ? "unavailable" : "…"}
+          hint={
+            runtime.quotaState()
+              ? (runtime.quotaState()?.live?.length ?? 0) > 0
+                ? "live"
+                : "cache"
+              : runtime.quotaError()
+                ? "unavailable"
+                : "…"
+          }
         />,
       )
       {
         const quota = runtime.quotaState()
         if (quota) {
-          for (const row of quotaSidebarRows(quota, { max: c ? 2 : 3 })) {
+          // Live provider /usage rows win; the opencode-quota cache is the
+          // fallback when no provider answered (e.g. non-DaseinAI gateways).
+          const live = quota.live ?? []
+          const quotaRows =
+            live.length > 0 ? liveQuotaRows(live, { max: c ? 2 : 3 }) : quotaSidebarRows(quota, { max: c ? 2 : 3 })
+          for (const row of quotaRows) {
             rows.push(
               <Row
                 runtime={runtime}

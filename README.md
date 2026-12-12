@@ -86,6 +86,8 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 | `subagentConcurrency` | `5` | 同时**运行**的子代理上限（1..5）；不是总量上限，槽位释放后可继续开。host/OMO 若限制更低，以更低者为准 |
 | `mirror.model` | 未设 | Mirror 专用模型 `providerID/modelID`；设置后用一个嵌套子会话执行（会话树可见），缺省继承会话模型、不建子会话 |
 | `orchestratorPersona` | `""` | 只注入 `orchestrator` agent 的 system prompt（`session.hook("context")`，出站生效、不写历史；≤4000 字，超限拒绝不截断） |
+| `agentsInjection` | `true` | 用宿主实时 agent 注册表生成 `<Agents>` 段，替换 OMO 硬编码的子代理清单（只替换真正的清单块；没有块时追加，保证模型知道能委派给谁、各自用途）；`false` 保留 OMO 原文 |
+| `quotaLive` | `true` | 读取 `opencode.json` 中带 `baseURL + apiKey` 的 provider，`GET {baseURL}/usage` 显示余额/配额（60s 缓存、8s 超时；失败如实标注 unavailable，不补零）；`false` 只读缓存、不发网络 |
 | `repo.maxFiles/maxBytes/maxDepth` | `200/65536/5` | 扫描范围上限 |
 
 ## 使用
@@ -93,6 +95,9 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 - 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar`（server 侧自定义只读工具，返回 settings/todo/tokens/compacts 四段 JSON 视图；**不是** TUI 原生侧栏，原生侧栏见 `src/tui.tsx`） / `nightmare_quota`（只读 quota 缓存：provider 余额/配额，无网络/无写入，见 `docs/QUOTA.md`） / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`；画像工具：`nightmare_persona_get/set` / `nightmare_prefs_get/append/merge` / `nightmare_profile_distill`（collect/pending/clear，超限拒绝+精简提示） / `nightmare_mirror`（画像总结 plan/apply，写经 setPersona/mergePrefs 受控回写）；写工具（需 `confirm:true` 显式授权 + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
 - 流程台账与时钟：`nightmare_run`（start/accept/compare/resume/report，纯数据台账；todo 清空时 run 内走 needs-assess，非 run 沿旧自动验收） / `nightmare_clock_set` / `nightmare_clock_get` / `nightmare_clock_clear`（`Date.now()` 存 deadline，查询时现算；覆盖写须 `confirm:true`；超时只报告，是否停由 budget/assess 门决定；进程重启清零）。
 - 提交策略：默认只有 `nightmare_commit_preview`（展示 `status`+`diffstat` 供人批准，不提交）；`autoCommit:true` 才出现 `nightmare_commit`。
+- 子代理消耗：委派出的子代理是独立会话（`parentID`），宿主的父会话 `tokens` 不含它。nightmare 通过 `session.list` 沿 `parentID` 汇总整棵子树，叠加进预算门与侧栏（节流 15s，成功事件强制刷新）；`status.get` 额外返回 `subtree`，TUI 显示 `host <total> tok (+N sub)`。见 `docs/USAGE.md §3.2`。
+- 子代理清单注入：`context` hook 读宿主实时 agent 注册表（`agent.list()`），渲染成 `<Agents>` 段并**替换** OMO 硬编码的那份（只换真正的清单块；没有块就追加），告诉模型当前能委派给谁、各自用途。`agentsInjection:false` 可关闭。见 `docs/AGENTS_INJECTION.md`。
+- 余额/配额：`nightmare_quota` 与侧栏 `QUOTA / BALANCE` 段在读取 `@slkiser/opencode-quota` 缓存之外，还会直接探测 `opencode.json` 里带 `baseURL+apiKey` 的 provider 的 `GET {baseURL}/usage`，显示 `remaining/balance`、周/月配额与今日花费；探测失败如实标 `unavailable`。见 `docs/QUOTA.md §3`。
 - 用量口径：预算与侧栏用宿主 `session.get` / `session.usage.updated` 的**累计快照**
   （input+output+reasoning+cache.read+cache.write，与 quota 同口径）；`execute.after`
   没有 token 字段，有 host 能力时不再用工具输出文本估算。旧宿主才回退 `est.`

@@ -16,7 +16,7 @@
 // - No timers, no polling. State maps are ≤50-entry LRU, in-memory only:
 //   process restart resets everything (same boundary as usage/budget).
 import type { Rpc } from "@opencode/plugin/rpc"
-import { getCompactCount, getAuthoritativeUsage, getHostUsage, recordHostUsage, totalTokenBuckets } from "./usage.js"
+import { getCompactCount, getAuthoritativeUsage, getHostUsage, getSubtreeUsage, recordHostUsage, totalTokenBuckets } from "./usage.js"
 import type { UsageSource, ModelUsageLine } from "./usage.js"
 import { checkSoft, checkHard } from "./budget.js"
 import type { BudgetTrack } from "./budget.js"
@@ -218,6 +218,11 @@ export interface StatusSnapshot {
   }
   /** Host-reported cumulative totals (session.get / usage.updated); null = unknown (not 0). */
   cumulative: CumulativeUsageSnapshot | null
+  /**
+   * Delegated child-session spend folded into `usage` (a subagent is its own
+   * session). 0/0 when nothing was delegated or the tree was not readable.
+   */
+  subtree: { tokens: number; usd: number }
   budget: { soft: BudgetTrackSnapshot; hard: BudgetTrackSnapshot }
   context: { warnAt: number; forceAt: number; action: "ask" | "compact" }
   clock: ClockSnapshot
@@ -668,6 +673,7 @@ export function buildStatusSnapshot(inp: StatusInputs): StatusSnapshot {
   const compacts = getCompactCount(sid)
   const auth = getAuthoritativeUsage(sid)
   const host = getHostUsage(sid)
+  const subtree = getSubtreeUsage(sid)
   const soft = checkSoft(inp.soft, sid)
   const hard = checkHard(inp.hard, sid)
   const clock = remaining(sid)
@@ -691,6 +697,7 @@ export function buildStatusSnapshot(inp: StatusInputs): StatusSnapshot {
     cumulative: host
       ? { cost: host.cost, tokens: host.tokens, total: totalTokenBuckets(host.tokens) }
       : null,
+    subtree: { tokens: subtree.tokens, usd: subtree.usd },
     budget: {
       soft: {
         limit: soft.limit,

@@ -1,7 +1,9 @@
 # QUOTA — 只读余额/配额查询（quota provider cache）
 
-范围：`src/quota.ts`（纯函数 + 工具工厂）、`scripts/quota-regression.test.mjs`、本文。
-只读模块：不 import provider HTTP 适配器、不发网络请求、不写缓存。已接线：
+范围：`src/quota.ts`（缓存解析 + 工具工厂）、`src/quota-live.ts`（provider
+`/usage` 探测）、`src/quota-rows.ts`（侧栏行纯函数）、
+`scripts/quota-regression.test.mjs`、`scripts/agents-quota-subtree.test.mjs`、本文。
+缓存解析只读；live 探测只发 `GET {baseURL}/usage`（无写入；8s 超时；60s 缓存）。已接线：
 `src/index.ts` 注册 `nightmare_quota` 工具，TUI 通过 RPC `quota.get` + `/nightmare_quota`
 展示同一份报告。
 
@@ -29,7 +31,27 @@
 - 排序：每个 provider 内 `balance > budget > quota > spend > usage > status`，
   其余按原始顺序；provider 按 `providerId` 排序，输出稳定。
 
-## 3. 路径与覆盖（Windows 安全）
+## 3. live provider 探测（`src/quota-live.ts`）
+
+缓存为空时侧栏仍要显示真实余额/配额：nightmare 读取 `opencode.json` 的
+`provider.*.options.{baseURL, apiKey}`，对每个目标发
+`GET {baseURL}/usage`（DaseinAI 兼容网关的余额/配额端点，实测返回
+`remaining` / `balance` / `subscription` / `usage.today`）。
+
+- 只读：`GET`、无写入、无凭据落盘；8s 超时；并发查询，最多 12 个 provider。
+- 归一化只取余额/配额子集：`remaining` / `balance` / `unit` / `planName` /
+  `isValid` / `subscription.{weekly,monthly}_{limit,usage}_usd` /
+  `usage.today.{total_tokens,actual_cost,requests}`。
+- 缓存 60s（`<state>/quota-live.json`，0600）；TTL 过期由读取方惰性后台刷新，
+  无常驻定时器。首次无缓存时等待一次（≤8s）再返回，避免侧栏空白。
+- 失败如实标注：`HTTP 401` / `ECONNREFUSED` / `no balance/quota fields in payload`；
+  错误串脱敏（`sk-…`、`Bearer …`、长 token）。**不补零、不猜**。
+- 无 `baseURL` 或 `apiKey` 的 provider 直接跳过（本地 ollama、`deepseek: {}` 等）。
+- 配置开关 `quotaLive`（默认 true）；关掉后只读缓存、不发网络请求。
+- 侧栏优先渲染 live 行（`liveQuotaRows`），缓存行仅作兜底；文本报告在缓存段后追加
+  `live provider probe (...)` 段。
+
+## 4. 路径与覆盖（Windows 安全）
 
 `resolveQuotaStateDir(env?, platform?)` 优先级：
 
@@ -44,7 +66,7 @@
 注意：quota 插件自身在 Windows 也按 `XDG_CACHE_HOME || ~/.cache` 落盘；
 若两者位置不一致，显式设置 `NIGHTMARE_QUOTA_STATE_DIR` 指向插件缓存即可。
 
-## 4. 工具参数（`createQuotaTool(deps?)`）
+## 5. 工具参数（`createQuotaTool(deps?)`）
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
@@ -54,7 +76,7 @@
 `execute` 永不抛错：目录缺失、文件不可读、JSON 损坏等都以文本说明原因。
 `deps` 仅供测试注入 `stateDir/env/platform/now`，生产直接调用即可。
 
-## 5. 验证
+## 6. 验证
 
 ```bash
 npm run -s typecheck
@@ -66,7 +88,7 @@ percent/budget/balance 排序与格式、stale 真实年龄、空/缺失目录�
 `json:true` 形状、缺失字段不补零、真实 v5 quantity/percent schema、脱敏、
 侧栏行（provider 上限、主指标优先级、stale 标记、`+N more` 折叠）。
 
-## 6. TUI 侧边栏（右侧栏 QUOTA 段）
+## 7. TUI 侧边栏（右侧栏 QUOTA 段）
 
 TUI 会在右侧栏渲染一个只读的 `QUOTA / BALANCE` 段，数据与文本报告同源：
 
@@ -84,7 +106,9 @@ gamma                             no values
 - 每个 provider 一行：主指标取优先级最高的可显示 entry（balance > budget > quota >
   spend > usage > status），并附真实缓存年龄；超过 6h 追加 `stale` 并转为警告色。
 - 上限 3 行（compact 模式 2 行），超出折叠为 `+N more providers`。
-- 无缓存目录 → `missing · run /quota`；目录存在但无有效条目 → `empty · run /quota`；
+- 有 live 探测结果时优先渲染 live 行（例：`daseinai  $30.78 · wk 69/100`），
+  余额保留两位小数；缓存行仅在 live 无数据时兜底，因此“缓存为空”不再等于“没有余额”。
+- 无缓存且无 live → `missing · run /quota`；目录存在但无有效条目 → `empty · run /quota`；
   provider 无任何可显示字段 → `no values`。**任何情况下都不补零**。
 - 点击任一行打开完整文本报告对话框（与 `/nightmare_quota` 同一份内容）。
 - 刷新时机：挂载时读一次 + `refresh` 行 / 点击 quota 行时强制重读。无常驻、无定时器。

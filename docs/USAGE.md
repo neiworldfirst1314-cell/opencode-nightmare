@@ -48,6 +48,22 @@ token 桶：`input / output / reasoning / cache.read / cache.write`；
 - 未知：`modelsSource === "none"` 时显示 `no model data`，不显示 0。
 - 边界：只统计 `assistant` 消息；`user`/`tool` 消息不计；缺 `model` 或 provider 的消息跳过。
 
+## 3.2 子代理（子会话）消耗
+
+`subagent` 委派出的子代理是**独立 session**（带 `parentID`），父会话的
+`SessionInfo.tokens` 不包含它。只读父会话会把大规模 fan-out 的消耗算成 0。
+
+- `listHostSessions(host)` 读 `session.list`（上限 500），`subtreeUsage(rootID, sessions)`
+  （`src/subtree-usage.ts`，纯函数）沿 `parentID` 汇总 root + 全部后代；
+  环/重复 id 安全，未连通的会话忽略。
+- 汇总值通过 `setSubtreeUsage(sid, tokens, usd)` 写入 `usage.ts`；`getAuthoritativeUsage`
+  返回 `self + subtree`（baseline 只作用于 self），所以预算门与侧栏自动含子代理消耗。
+- 刷新时机：`tool.execute.before` 门内节流 15s；`session.execution.succeeded`
+  强制刷新一次。`session.list` 不可用 → 子树为 0，门退回只看父会话（不阻断）。
+- `status.get` 新增 `subtree: { tokens, usd }`；`cumulative` 仍保持宿主自身的快照语义，
+  TUI usage 行显示 `host <total+subtree> tok (+N sub) · $cost`。
+- 未知 ≠ 0：子树没测到就是 0/0，不显示假数字。
+
 ## 4. 预算门（`src/budget.ts`）
 
 `getBudgetState(track, sid)` / `checkSoft` / `checkHard` 统一走 `getAuthoritativeUsage`：

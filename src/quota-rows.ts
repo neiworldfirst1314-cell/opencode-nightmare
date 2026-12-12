@@ -38,6 +38,156 @@ export interface QuotaSidebarRow {
   tone: "normal" | "muted" | "warning"
 }
 
+/** Structural subset of QuotaLiveProvider (see src/quota-live.ts). */
+export interface LiveQuotaRowInput {
+  providerId: string
+  ok: boolean
+  remaining?: number
+  balance?: number
+  unit?: string
+  plan?: string
+  weekly?: { used?: number; limit?: number }
+  monthly?: { used?: number; limit?: number }
+  today?: { cost?: number }
+  error?: string
+}
+
+/** "31.55" / "1.2k" — keep the rail narrow, never invent precision. */
+function formatAmount(value: number): string {
+  if (!Number.isFinite(value)) return ""
+  const abs = Math.abs(value)
+  if (abs >= 1_000_000) return `${Math.round(value / 100_000) / 10}M`
+  if (abs >= 10_000) return `${Math.round(value / 1_000)}k`
+  if (abs >= 100) return String(Math.round(value))
+  return String(Math.round(value * 100) / 100)
+}
+
+function formatMoney(value: number, unit?: string): string {
+  if (!Number.isFinite(value)) return ""
+  const abs = Math.abs(value)
+  // Balance/quota money keeps cents: "$30.78" is the real number, "$31" is not.
+  const amount =
+    abs >= 1_000_000
+      ? `${Math.round(value / 100_000) / 10}M`
+      : abs >= 10_000
+        ? `${Math.round(value / 1_000)}k`
+        : value.toFixed(2).replace(/\.00$/, "")
+  const code = (unit ?? "USD").toUpperCase()
+  if (code === "USD") return `$${amount}`
+  return `${amount} ${code}`
+}
+
+/** Balance first (wallet), then remaining credit. */
+function liveHeadline(provider: LiveQuotaRowInput): string | null {
+  const unit = provider.unit
+  if (provider.balance !== undefined) return `${formatMoney(provider.balance, unit)} left`
+  if (provider.remaining !== undefined) return `${formatMoney(provider.remaining, unit)} left`
+  return null
+}
+
+/** "wk 68/100" when a weekly window is reported; monthly is the fallback. */
+function liveWindow(provider: LiveQuotaRowInput): string | null {
+  const window = provider.weekly ?? provider.monthly
+  if (!window) return null
+  const prefix = provider.weekly ? "wk" : "mo"
+  const used = window.used !== undefined ? formatAmount(window.used) : ""
+  const limit = window.limit !== undefined ? formatAmount(window.limit) : ""
+  if (used && limit) return `${prefix} ${used}/${limit}`
+  if (limit) return `${prefix} ${limit} cap`
+  if (used) return `${prefix} ${used} used`
+  return null
+}
+
+/**
+ * Plain-text companion for the `/nightmare_quota` report dialog: the live
+ * provider probe, one line per provider. Same honesty rules as the rows —
+ * a failed probe says so, nothing is invented.
+ */
+export function liveQuotaReport(
+  providers: readonly LiveQuotaRowInput[],
+  fetchedAt: string,
+): string {
+  if (providers.length === 0) {
+    return "live provider probe: no provider with baseURL + apiKey in opencode.json (nothing to query)."
+  }
+  const lines = [`live provider probe (${fetchedAt}):`]
+  for (const provider of providers) {
+    if (!provider.ok) {
+      lines.push(`- ${provider.providerId}: unavailable${provider.error ? ` (${provider.error})` : ""}`)
+      continue
+    }
+    const parts: string[] = []
+    if (provider.balance !== undefined) parts.push(`balance ${formatMoney(provider.balance, provider.unit)}`)
+    if (provider.remaining !== undefined) parts.push(`remaining ${formatMoney(provider.remaining, provider.unit)}`)
+    if (provider.plan) parts.push(`plan ${provider.plan}`)
+    if (provider.weekly) {
+      const used = provider.weekly.used !== undefined ? formatAmount(provider.weekly.used) : ""
+      const limit = provider.weekly.limit !== undefined ? formatAmount(provider.weekly.limit) : ""
+      if (used && limit) parts.push(`weekly ${used}/${limit}`)
+      else if (limit) parts.push(`weekly cap ${limit}`)
+      else if (used) parts.push(`weekly ${used} used`)
+    }
+    if (provider.monthly) {
+      const used = provider.monthly.used !== undefined ? formatAmount(provider.monthly.used) : ""
+      const limit = provider.monthly.limit !== undefined ? formatAmount(provider.monthly.limit) : ""
+      if (used && limit) parts.push(`monthly ${used}/${limit}`)
+      else if (limit) parts.push(`monthly cap ${limit}`)
+      else if (used) parts.push(`monthly ${used} used`)
+    }
+    if (provider.today?.cost !== undefined) {
+      parts.push(`today ${formatMoney(provider.today.cost, provider.unit)}`)
+    }
+    lines.push(`- ${provider.providerId}: ${parts.length > 0 ? parts.join(" · ") : "no values"}`)
+  }
+  return lines.join("\n")
+}
+
+/**
+ * Build the sidebar's live QUOTA rows (pure: no IO, no timers).
+ * One row per provider that answered or failed; a failed provider says
+ * "unavailable" instead of a fake zero. Providers beyond `max` collapse.
+ */
+export function liveQuotaRows(
+  providers: readonly LiveQuotaRowInput[],
+  opts: { max?: number } = {},
+): QuotaSidebarRow[] {
+  const requested = Math.floor(opts.max ?? QUOTA_SIDEBAR_MAX)
+  const max = Number.isFinite(requested)
+    ? Math.max(1, Math.min(QUOTA_SIDEBAR_MAX, requested))
+    : QUOTA_SIDEBAR_MAX
+  const shown = providers.slice(0, max)
+  const rows: QuotaSidebarRow[] = []
+  for (const provider of shown) {
+    if (!provider.ok) {
+      rows.push({ label: provider.providerId, value: "unavailable", tone: "muted" })
+      continue
+    }
+    const parts: string[] = []
+    const headline = liveHeadline(provider)
+    if (headline) parts.push(headline)
+    const window = liveWindow(provider)
+    if (window) parts.push(window)
+    if (parts.length === 0 && provider.today?.cost !== undefined) {
+      const cost = formatMoney(provider.today.cost, provider.unit)
+      if (cost) parts.push(`${cost} today`)
+    }
+    rows.push({
+      label: provider.providerId,
+      value: parts.length > 0 ? parts.join(" · ") : "no values",
+      tone: parts.length > 0 ? "normal" : "muted",
+    })
+  }
+  const hidden = providers.length - shown.length
+  if (hidden > 0) {
+    rows.push({
+      label: "",
+      value: `+${hidden} more provider${hidden === 1 ? "" : "s"}`,
+      tone: "muted",
+    })
+  }
+  return rows
+}
+
 /** Right-rail row cap: the host sidebar is ~35 columns, not a report page. */
 export const QUOTA_SIDEBAR_MAX = 3
 

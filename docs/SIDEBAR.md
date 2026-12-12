@@ -11,7 +11,7 @@
 > 注意区分：**终端里真正渲染的右侧栏**是 `src/tui.tsx`（`slot({append:"sidebar.content"})`），
 > 那里的 `QUOTA / BALANCE` 段读 `quota.get {json:true}` 并用 `src/quota-rows.ts` 的纯函数
 > 生成行；与本文件的 JSON 视图是两条独立路径，共用同一份 quota 数据但形状不同。
-> 详见 `docs/QUOTA.md` §6。
+> 详见 `docs/QUOTA.md` §7。
 
 ## 1. 四块内容
 
@@ -19,11 +19,15 @@
 |---|---|---|---|
 | 1 | `settings` | budget / context / disabledTools / autoCommit，只读脱敏展示 | `NightmareConfig`（已加载的 `cfg`） |
 | 2 | `todo` | 空列表 + “后续功能”文案，不写任何逻辑 | 无（常量占位） |
-| 3 | `tokens` | 已用 token 数，只留数据槽 | usage 接口 `checkBudget(cfg, sid).used` |
+| 3 | `tokens` | 已用 token 数（含子代理子会话），只留数据槽 | usage 接口 `checkBudget(cfg, sid).used` |
 | 4 | `compacts` | 压缩次数，只留数据槽 | usage/宿主压缩计数（`readCompacts` 注入） |
 
 约束：**无常驻、无定时器、零运行时依赖**（仅 `import type` + 纯函数）。
 侧栏不调用 `recordUsage`，不自己累加、不估算 token。
+
+> `tokens` 槽的数值来自 `checkSoft(...).used`，而 `getAuthoritativeUsage` 已叠加
+> 子代理子会话的消耗（见 `docs/USAGE.md` §3.2），所以这里的数字是
+> “本会话 + 所有委派子会话”的真实总量，不是父会话单独的值。
 
 ## 2. 隐私红线
 

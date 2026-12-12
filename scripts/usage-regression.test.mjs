@@ -811,6 +811,74 @@ async function main() {
     assert.doesNotMatch(w2.map((p) => p.text).join("\n"), /Narrow the scope now/)
   })
 
+  await test("agents injection replaces the foreign <Agents> block with the live registry", async () => {
+    const hooks = {}
+    const host5 = {
+      agent: {
+        list: async () => [
+          { name: "orchestrator", mode: "primary", description: "entry point" },
+          { name: "explorer", mode: "subagent", description: "fast recon" },
+          { name: "oracle", mode: "all", description: "strategy advice" },
+        ],
+      },
+      session: {
+        generate: async () => ({ text: "{}" }),
+        context: async () => [],
+        hook: async (name, cb) => { hooks[name] = cb },
+      },
+      tool: { hook: async () => {}, transform: async () => {}, reload: async () => {} },
+      event: { subscribe: async function* () {} },
+      rpc: { register: async () => ({ dispose: async () => {} }) },
+    }
+    const b5 = await index.buildNightmare(host5, path.join(os.tmpdir(), "opencode", "nightmare-agents-inject"))
+    await index.attachSessionHooks(host5, b5)
+
+    const system = [{ type: "text", text: "You are Orchestrator.\n\n<Agents>\n- @explorer — old\n- @oracle — old\n</Agents>\n" }]
+    await hooks.context({ sessionID: "ses_agents_inject", agent: "orchestrator", system })
+    const text = system.map((p) => p.text).join("\n")
+    assert.match(text, /`explorer` — fast recon/)
+    assert.match(text, /`oracle` — strategy advice/)
+    assert.doesNotMatch(text, /@explorer/)
+    assert.doesNotMatch(text, /`orchestrator`/, "the agent we inject for is never listed as a target")
+  })
+
+  await test("delegated child-session usage counts toward the parent budget row", async () => {
+    const host6 = {
+      session: {
+        get: async ({ sessionID }) => {
+          if (sessionID === "ses_parent_budget") return { cost: 0.1, tokens: BUCKETS(100, 0, 0, 0, 0) }
+          throw new Error(`session not found: ${sessionID}`)
+        },
+        list: async () => ({
+          data: [
+            { id: "ses_parent_budget", parentID: null, tokens: BUCKETS(100, 0, 0, 0, 0), cost: 0.1 },
+            { id: "ses_child_budget", parentID: "ses_parent_budget", tokens: BUCKETS(50, 0, 0, 0, 0), cost: 0.05 },
+          ],
+        }),
+        generate: async () => ({ text: "{}" }),
+        context: async () => [],
+      },
+      tool: { hook: async () => {}, transform: async () => {}, reload: async () => {} },
+      event: { subscribe: async function* () {} },
+      rpc: { register: async () => ({ dispose: async () => {} }) },
+    }
+    const b6 = await index.buildNightmare(host6, path.join(os.tmpdir(), "opencode", "nightmare-subtree-budget"))
+    await b6.rpcHandlers["settings.set"]({
+      scope: "session",
+      sessionID: "ses_parent_budget",
+      budgetSoft: { limit: 100000, unit: "tokens" },
+      budgetHard: { limit: 200000, unit: "tokens" },
+    })
+    await b6.onEvent({
+      event: { type: "tool.execute.before", properties: { sessionID: "ses_parent_budget", tool: "read" } },
+    })
+    const reply = await b6.rpcHandlers["status.get"]({ sessionID: "ses_parent_budget" })
+    assert.equal(reply.ok, true)
+    assert.equal(reply.status.usage.tokens, 150, "parent 100 + delegated child 50")
+    assert.equal(reply.status.cumulative.total, 100, "cumulative stays the host's own snapshot")
+    assert.equal(reply.status.subtree.tokens, 50)
+  })
+
   await test("assesser rework ceiling follows settings RPC (global + per-session)", async () => {
     const b = await index.buildNightmare(makeHost(true), INSTANCE)
     const major = [{ id: "f1", severity: "major", detail: "boom" }]
