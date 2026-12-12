@@ -1579,18 +1579,23 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   // Subagent (child) sessions: their prompts are delegated tasks, not user
   // preferences. Mirror must never distill them into the shared profile.
   const subagentSessions = new Set<string>()
-  const markSubagentSession = (sid: string, isChild: boolean): void => {
+  /** child session id → parent session id (for subtree refreshes on completion). */
+  const parentOfSubagent = new Map<string, string>()
+  const markSubagentSession = (sid: string, isChild: boolean, parentID?: string): void => {
     if (!sid) return
     if (!isChild) {
       subagentSessions.delete(sid)
+      parentOfSubagent.delete(sid)
       return
     }
     subagentSessions.delete(sid)
     subagentSessions.add(sid)
+    if (parentID) parentOfSubagent.set(sid, parentID)
     while (subagentSessions.size > 200) {
       const oldest = subagentSessions.values().next().value as string | undefined
       if (oldest === undefined) break
       subagentSessions.delete(oldest)
+      parentOfSubagent.delete(oldest)
     }
   }
   const generateMirrorWithModel = async (
@@ -2615,6 +2620,7 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     collectModels,
     isMirrorChildSession: (sid: string) => mirrorChildSessions.has(sid),
     isSubagentSession: (sid: string) => subagentSessions.has(sid),
+    parentOfSubagent: (sid: string) => parentOfSubagent.get(sid) ?? null,
     markSubagentSession,
     isSessionDisabled,
     orchestratorPersona: (sid: string) => effectiveCfg(sid || "default").orchestratorPersona ?? "",
@@ -2920,7 +2926,11 @@ export default Plugin.define({
             // Auto mode: one run ledger per NEW ROOT session. Child sessions
             // (subagents) carry parentID and are skipped.
             const isChild = typeof data.parentID === "string" && !!data.parentID
-            built.markSubagentSession(data.sessionID, isChild)
+            built.markSubagentSession(
+              data.sessionID,
+              isChild,
+              typeof data.parentID === "string" ? data.parentID : undefined,
+            )
             if (!isChild) {
               built.beginAutoRun(data.sessionID)
             }
@@ -2936,7 +2946,14 @@ export default Plugin.define({
             void built.syncSubtreeUsage(sid, true).catch(() => { /* subtree best-effort */ })
             void built.collectModels(sid, true).catch(() => { /* keep last good scan */ })
             // Subagent sessions are delegated tasks, not user profile evidence.
-            if (built.isSubagentSession(sid)) continue
+            if (built.isSubagentSession(sid)) {
+              // The child just finished: fold its spend into the parent's
+              // subtree row now instead of waiting for the parent's next tool
+              // call (otherwise the parent shows a stale, half-counted total).
+              const parent = built.parentOfSubagent(sid)
+              if (parent) void built.syncSubtreeUsage(parent, true).catch(() => { /* best-effort */ })
+              continue
+            }
             if (isMirrorRunning(sid)) continue
             void built.triggerMirror(sid).catch(() => { /* triggerMirror never rejects; belt-and-suspenders */ })
           } else if (
