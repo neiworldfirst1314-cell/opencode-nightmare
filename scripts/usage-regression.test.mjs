@@ -879,6 +879,55 @@ async function main() {
     assert.equal(reply.status.subtree.tokens, 50)
   })
 
+  await test("budget.reset clears the delegated subtree and survives a re-sync", async () => {
+    const host7 = {
+      session: {
+        get: async ({ sessionID } = {}) => {
+          if (sessionID === "ses_reset_sub") return { cost: 0.1, tokens: BUCKETS(100, 0, 0, 0, 0) }
+          throw new Error(`session not found: ${sessionID}`)
+        },
+        list: async () => ({
+          data: [
+            { id: "ses_reset_sub", parentID: null, tokens: BUCKETS(100, 0, 0, 0, 0), cost: 0.1 },
+            { id: "ses_reset_child", parentID: "ses_reset_sub", tokens: BUCKETS(50, 0, 0, 0, 0), cost: 0.05 },
+          ],
+        }),
+        generate: async () => ({ text: "{}" }),
+        context: async () => [],
+      },
+      tool: { hook: async () => {}, transform: async () => {}, reload: async () => {} },
+      event: { subscribe: async function* () {} },
+      rpc: { register: async () => ({ dispose: async () => {} }) },
+    }
+    const b7 = await index.buildNightmare(host7, path.join(os.tmpdir(), "opencode", "nightmare-budget-reset"))
+    await b7.rpcHandlers["settings.set"]({
+      scope: "session",
+      sessionID: "ses_reset_sub",
+      budgetSoft: { limit: 100000, unit: "tokens" },
+      budgetHard: { limit: 200000, unit: "tokens" },
+    })
+    await b7.onEvent({
+      event: { type: "tool.execute.before", properties: { sessionID: "ses_reset_sub", tool: "read" } },
+    })
+    const before = await b7.rpcHandlers["status.get"]({ sessionID: "ses_reset_sub" })
+    assert.equal(before.status.usage.tokens, 150, "parent 100 + child 50 before the reset")
+
+    const reset = await b7.rpcHandlers["budget.reset"]({ sessionID: "ses_reset_sub" })
+    assert.equal(reset.ok, true)
+    assert.equal(reset.used.tokens, 0, "reset response reports zero, not the pre-reset total")
+
+    const after = await b7.rpcHandlers["status.get"]({ sessionID: "ses_reset_sub" })
+    assert.equal(after.status.usage.tokens, 0)
+    assert.equal(after.status.subtree.tokens, 0, "the delegated subtree was reset too")
+
+    // A later tool call re-syncs host + subtree; the baseline must hold.
+    await b7.onEvent({
+      event: { type: "tool.execute.before", properties: { sessionID: "ses_reset_sub", tool: "read" } },
+    })
+    const again = await b7.rpcHandlers["status.get"]({ sessionID: "ses_reset_sub" })
+    assert.equal(again.status.usage.tokens, 0, "the reset must not snap back on the next sync")
+  })
+
   await test("assesser rework ceiling follows settings RPC (global + per-session)", async () => {
     const b = await index.buildNightmare(makeHost(true), INSTANCE)
     const major = [{ id: "f1", severity: "major", detail: "boom" }]

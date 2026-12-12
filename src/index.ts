@@ -1237,7 +1237,13 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         }
         if (rec.disabled === true) setSessionDisabled(sid, true)
         if (rec.usageBaseline) {
-          setUsageBaseline(sid, rec.usageBaseline.tokens, rec.usageBaseline.usd)
+          setUsageBaseline(
+            sid,
+            rec.usageBaseline.tokens,
+            rec.usageBaseline.usd,
+            rec.usageBaseline.subtreeTokens ?? 0,
+            rec.usageBaseline.subtreeUsd ?? 0,
+          )
         }
       }
     } finally {
@@ -1895,17 +1901,33 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     "budget.reset": async (input: unknown): Promise<unknown> => {
       const rec = isRecord(input) ? input : {}
       const sid = typeof rec.sessionID === "string" && rec.sessionID ? rec.sessionID : "default"
+      // The baseline is captured from the CURRENT reading, so refresh the host
+      // snapshot (and the delegated subtree) first. Resetting an unknown/stale
+      // counter produced baseline 0, which made the next snapshot look like the
+      // reset never happened ("TUI says reset, gate still counts").
+      try {
+        await syncHostUsage(sid, true)
+      } catch {
+        /* unknown stays unknown — baseline falls back to the recorded value */
+      }
+      try {
+        await syncSubtreeUsage(sid, true)
+      } catch {
+        /* subtree best-effort */
+      }
       // Clear both halves of the lock: the consumption baseline (host totals
       // are cumulative, so a counter reset alone would be re-added on the next
       // snapshot) and the sticky hard-kill marker. Configured limits untouched.
       const reset = resetUsage(sid)
       clearKilled(sid)
-      const persisted = patchSessionState(sid, { usageBaseline: reset.baseline })
-      try {
-        await syncHostUsage(sid, false)
-      } catch {
-        /* unknown stays unknown */
-      }
+      const persisted = patchSessionState(sid, {
+        usageBaseline: {
+          tokens: reset.baseline.tokens,
+          usd: reset.baseline.usd,
+          subtreeTokens: reset.subtreeBaseline.tokens,
+          subtreeUsd: reset.subtreeBaseline.usd,
+        },
+      })
       const used = getAuthoritativeUsage(sid)
       const models = await collectModels(sid, false)
       return {

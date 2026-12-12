@@ -32,6 +32,9 @@ export const SESSION_STATE_VERSION = 1
 export interface PersistedUsageBaseline {
   tokens: number
   usd: number
+  /** Delegated subtree totals at reset time (optional: older files omit them). */
+  subtreeTokens?: number
+  subtreeUsd?: number
 }
 
 export interface PersistedSession {
@@ -81,10 +84,17 @@ function cleanSession(v: unknown, fallbackAt: number): PersistedSession | null {
   if (typeof v.disabled === "boolean") out.disabled = v.disabled
   if (isRecord(v.settings)) out.settings = v.settings
   if (isRecord(v.usageBaseline)) {
-    out.usageBaseline = {
+    const baseline: PersistedUsageBaseline = {
       tokens: cleanAmount(v.usageBaseline.tokens),
       usd: cleanAmount(v.usageBaseline.usd),
     }
+    if (v.usageBaseline.subtreeTokens !== undefined) {
+      baseline.subtreeTokens = cleanAmount(v.usageBaseline.subtreeTokens)
+    }
+    if (v.usageBaseline.subtreeUsd !== undefined) {
+      baseline.subtreeUsd = cleanAmount(v.usageBaseline.subtreeUsd)
+    }
+    out.usageBaseline = baseline
   }
   return out
 }

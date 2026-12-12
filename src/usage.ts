@@ -127,6 +127,12 @@ const baselineBySession = new Map<string, UsageTotals>
  * consumption, not the children that already ran.
  */
 const subtreeBySession = new Map<string, UsageTotals>()
+/**
+ * Subtree consumption at the last /budget-refresh. Delegated children are
+ * already spent, so a reset must move their baseline too — otherwise the row
+ * would go back to the old total on the next session.list sync.
+ */
+const subtreeBaselineBySession = new Map<string, UsageTotals>()
 
 /** Replace the cached subtree totals for one session (index.ts refresh). */
 export function setSubtreeUsage(sessionID: string, tokens: number, usd: number): UsageTotals {
@@ -139,6 +145,12 @@ export function setSubtreeUsage(sessionID: string, tokens: number, usd: number):
 /** Current cached subtree totals (0/0 when never refreshed). */
 export function getSubtreeUsage(sessionID: string): UsageTotals {
   const v = touch(subtreeBySession, normalizeSessionID(sessionID))
+  return v ? { ...v } : { tokens: 0, usd: 0 }
+}
+
+/** Subtree totals counted at the last /budget-refresh (0/0 when never reset). */
+export function getSubtreeBaseline(sessionID: string): UsageTotals {
+  const v = subtreeBaselineBySession.get(normalizeSessionID(sessionID))
   return v ? { ...v } : { tokens: 0, usd: 0 }
 }
 function touch<K, V>(m: Map<K, V>, key: K): V | undefined {
@@ -352,10 +364,11 @@ export function getAuthoritativeUsage(sessionID: string): AuthoritativeUsage {
   const raw = rawAuthoritativeUsage(id)
   const baseline = baselineBySession.get(id)
   const subtree = subtreeBySession.get(id)
+  const subtreeBaseline = subtreeBaselineBySession.get(id)
   const selfTokens = baseline ? Math.max(0, raw.tokens - baseline.tokens) : raw.tokens
   const selfUsd = baseline ? Math.max(0, raw.usd - baseline.usd) : raw.usd
-  const childTokens = subtree?.tokens ?? 0
-  const childUsd = subtree?.usd ?? 0
+  const childTokens = Math.max(0, (subtree?.tokens ?? 0) - (subtreeBaseline?.tokens ?? 0))
+  const childUsd = Math.max(0, (subtree?.usd ?? 0) - (subtreeBaseline?.usd ?? 0))
   if (childTokens === 0 && childUsd === 0) {
     if (!baseline) return raw
     return { tokens: selfTokens, usd: selfUsd, source: raw.source, known: raw.known }
@@ -381,10 +394,18 @@ export function setUsageBaseline(
   sessionID: string,
   tokens: number,
   usd: number,
+  subtreeTokens = 0,
+  subtreeUsd = 0,
 ): UsageTotals {
   const id = normalizeSessionID(sessionID)
   const baseline = { tokens: cleanAmount(Number(tokens)), usd: cleanAmount(Number(usd)) }
   insertCapped(baselineBySession, id, baseline)
+  if (subtreeTokens > 0 || subtreeUsd > 0) {
+    insertCapped(subtreeBaselineBySession, id, {
+      tokens: cleanAmount(Number(subtreeTokens)),
+      usd: cleanAmount(Number(subtreeUsd)),
+    })
+  }
   return { ...baseline }
 }
 
@@ -395,13 +416,18 @@ export function setUsageBaseline(
  */
 export function resetUsage(sessionID: string): {
   baseline: UsageTotals
+  subtreeBaseline: UsageTotals
   before: AuthoritativeUsage
 } {
   const id = normalizeSessionID(sessionID)
   const before = rawAuthoritativeUsage(id)
   const baseline = { tokens: before.tokens, usd: before.usd }
   insertCapped(baselineBySession, id, baseline)
-  return { baseline: { ...baseline }, before }
+  // Delegated spend is already real: move its baseline to "now" as well, so a
+  // reset really starts from zero instead of snapping back on the next sync.
+  const subtree = { ...getSubtreeUsage(id) }
+  insertCapped(subtreeBaselineBySession, id, subtree)
+  return { baseline: { ...baseline }, subtreeBaseline: { ...subtree }, before }
 }
 
 export interface ExtractedUsage {

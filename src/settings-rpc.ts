@@ -16,7 +16,15 @@
 // - No timers, no polling. State maps are ≤50-entry LRU, in-memory only:
 //   process restart resets everything (same boundary as usage/budget).
 import type { Rpc } from "@opencode/plugin/rpc"
-import { getCompactCount, getAuthoritativeUsage, getHostUsage, getSubtreeUsage, recordHostUsage, totalTokenBuckets } from "./usage.js"
+import {
+  getCompactCount,
+  getAuthoritativeUsage,
+  getHostUsage,
+  getSubtreeBaseline,
+  getSubtreeUsage,
+  recordHostUsage,
+  totalTokenBuckets,
+} from "./usage.js"
 import type { UsageSource, ModelUsageLine } from "./usage.js"
 import { checkSoft, checkHard } from "./budget.js"
 import type { BudgetTrack } from "./budget.js"
@@ -673,7 +681,13 @@ export function buildStatusSnapshot(inp: StatusInputs): StatusSnapshot {
   const compacts = getCompactCount(sid)
   const auth = getAuthoritativeUsage(sid)
   const host = getHostUsage(sid)
-  const subtree = getSubtreeUsage(sid)
+  const subtreeRaw = getSubtreeUsage(sid)
+  const subtreeBase = getSubtreeBaseline(sid)
+  // Net of the last /budget-refresh, so the field agrees with `usage`.
+  const subtree = {
+    tokens: Math.max(0, subtreeRaw.tokens - subtreeBase.tokens),
+    usd: Math.max(0, subtreeRaw.usd - subtreeBase.usd),
+  }
   const soft = checkSoft(inp.soft, sid)
   const hard = checkHard(inp.hard, sid)
   const clock = remaining(sid)
