@@ -840,6 +840,13 @@ async function main() {
     assert.match(text, /`oracle` — strategy advice/)
     assert.doesNotMatch(text, /@explorer/)
     assert.doesNotMatch(text, /`orchestrator`/, "the agent we inject for is never listed as a target")
+
+    // Subagents must NOT receive the delegation list: fixer/explorer cannot
+    // delegate, and telling them otherwise invites refused calls.
+    const subSystem = []
+    await hooks.context({ sessionID: "ses_agents_inject", agent: "explorer", system: subSystem })
+    const subText = subSystem.map((p) => p.text).join("\n")
+    assert.doesNotMatch(subText, /Delegation targets available/)
   })
 
   await test("delegated child-session usage counts toward the parent budget row", async () => {

@@ -1180,6 +1180,9 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   const subtreeSyncedAt = new Map<string, number>()
   const syncSubtreeUsage = async (sessionID: string, force = false): Promise<void> => {
     const sid = sessionID || "default"
+    // A subagent session has no descendants of its own: walking the tree for
+    // it is pure overhead on every tool call inside the child.
+    if (subagentSessions.has(sid)) return
     const last = subtreeSyncedAt.get(sid) ?? 0
     if (!force && Date.now() - last < 15_000) return
     subtreeSyncedAt.set(sid, Date.now())
@@ -2720,38 +2723,29 @@ export async function attachSessionHooks(ctx: unknown, built: SessionHookTarget)
         // failed forced compact it tells the model to ask for /compact.
         const guidance = built.contextGuidance(sid)
         if (guidance) system.push({ type: "text", text: guidance })
-        // Delegation targets: replace the host prompt's hard-coded <Agents>
-        // block (OMO ships one) with the live agent registry. When no block
-        // exists, append our own section so the model still knows what it can
-        // delegate to. Never injects into a session that turned it off.
-        if (built.agentsInjectionEnabled()) {
+        const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : ""
+        // Delegation targets are injected ONLY for the orchestrator (the agent
+        // that actually delegates). Injecting "you can call subagent" into a
+        // subagent's own prompt is wrong: fixer/explorer cannot delegate, and
+        // telling them otherwise invites refused calls (or nesting).
+        if (agent && agent === built.orchestratorAgent() && built.agentsInjectionEnabled()) {
           try {
             const agents = await built.hostAgents()
             if (agents.length > 0) {
-              const self = typeof rec.agent === "string" ? rec.agent : undefined
-              const result = injectAgentsSection(system, agents, { self })
+              const result = injectAgentsSection(system, agents, { self: agent })
               // Opt-in diagnostic: never prints prompt text, only what happened
               // and which names were offered. Default off (no log noise).
               if (process.env.NIGHTMARE_DEBUG_AGENTS === "1") {
                 const names = agents.map((a) => `${a.name}:${a.mode ?? "?"}${a.hidden ? ":hidden" : ""}`).join(",")
-                const shapes = system
-                  .map((part) => {
-                    const text =
-                      typeof part === "string" ? part : (part as { text?: unknown } | null)?.text
-                    return typeof text === "string" ? `${text.length}${text.includes("<Agents>") ? "+A" : ""}` : "?"
-                  })
-                  .join(",")
                 console.warn(
-                  `nightmare: agents injection ${result.replaced > 0 ? "replaced" : "appended"} self=${self ?? "-"} parts=[${shapes}] registry=${names}`,
+                  `nightmare: agents injection ${result.replaced > 0 ? "replaced" : "appended"} self=${agent} registry=${names}`,
                 )
-
               }
             }
           } catch {
             /* registry unavailable → leave the prompt untouched */
           }
         }
-        const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : ""
         if (!agent || agent !== built.orchestratorAgent()) return
         const concurrency = built.subagentConcurrency(sid)
         system.push({
