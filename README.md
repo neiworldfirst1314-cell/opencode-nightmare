@@ -2,14 +2,18 @@
 
 [English](README.en.md) | **简体中文**
 
-轻量 OpenCode v2 插件：会话预算（soft 告警 / hard 阻断双轨）、上下文阈值（模型可见提示或强制 compact）、禁用工具门、只读仓库与 git 操作、quota 余额侧栏、assesser 验收→返工闭环与 testflight 测试、全局共享画像（mirror）。零运行时依赖、无常驻服务、无定时器，适合 4G 小内存机器。
+Nightmare 帮你在 OpenCode v2 里跟踪长任务。侧栏会把子代理消耗的 Token 计入总用量。你可以给每个会话设预算，快用完时收到提醒，达到硬上限时阻止后续工具调用。
+
+想知道某个子代理停在哪一步？在父会话里输入 `/nightmare-subagents`，选中它就能查看执行记录。即使任务已经结束或中断，也能从这里打开。按 `Esc` 返回父会话。
+
+需要验收时，用 `testflight` 跑测试，让 `assesser` 对照任务要求检查结果，列出需要返工的地方。插件没有运行时依赖，也不需要额外启动后台服务。
 
 ## 安装
 
 要求：OpenCode v2.x + Node.js >= 18。插件是源码目录，**不需要 `npm install`、不需要 build**；OpenCode 直接加载 `src/index.ts` 与 `src/tui.tsx`。
 
 ```bash
-git clone <repo-url> opencode-nightmare
+git clone https://github.com/neiworldfirst1314-cell/opencode-nightmare.git
 cd opencode-nightmare
 node scripts/install.mjs
 ```

@@ -2,14 +2,18 @@
 
 **English** | [简体中文](README.md)
 
-A lightweight OpenCode v2 plugin: per-session budget (dual-track soft warning / hard block), context thresholds (model-visible guidance or forced compact), a disabled-tools gate, read-only repo and git operations, a quota-balance sidebar, an assesser accept→rework loop plus testflight testing, and a globally shared profile (mirror). Zero runtime dependencies, no resident service, no timers — it runs comfortably on a 4 GB machine.
+Nightmare helps you track long-running tasks in OpenCode v2. The sidebar counts tokens used by subagents toward the session total. Set a budget for each session to get an early warning or block further tool calls at a hard limit.
+
+Wondering where a subagent stopped? Run `/nightmare-subagents` in the parent session and select the agent to read its history, even after the task finished or was interrupted. Press `Esc` to return to the parent.
+
+When the work is ready for review, use `testflight` to run tests and `assesser` to check the results against your requirements and flag anything that needs another pass. Nightmare has no runtime dependencies and needs no separate service.
 
 ## Install
 
 Requirements: OpenCode v2.x + Node.js >= 18. The plugin is a source directory — **no `npm install`, no build step**; OpenCode loads `src/index.ts` and `src/tui.tsx` directly.
 
 ```bash
-git clone <repo-url> opencode-nightmare
+git clone https://github.com/neiworldfirst1314-cell/opencode-nightmare.git
 cd opencode-nightmare
 node scripts/install.mjs
 ```
