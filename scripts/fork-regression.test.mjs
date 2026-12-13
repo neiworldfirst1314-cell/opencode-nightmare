@@ -134,12 +134,16 @@ async function main() {
     await test("create forks the PRE-create state: rollback empties the list", async () => {
       const b = await build(index, "create")
       const ctx = { sessionID: "ses_fork_create" }
+      // forkConfirm defaults on: the implicit pre-create snapshot needs the
+      // user's agreement, expressed here as confirm:true.
       const created = await b.tools.nightmare_todo_create.execute(
-        { objective: "重构", items: ["a", "b", "c"] },
+        { objective: "重构", items: ["a", "b", "c"], confirm: true },
         ctx,
       )
       assert.equal(created.forked, true)
       assert.ok(created.forkNote.includes("已备份"), created.forkNote)
+      const view = await b.tools.nightmare_fork_view.execute({}, ctx)
+      assert.equal(view.fork.todoTotal, 0, "snapshot must show the pre-create list, not the new items")
 
       const before = await b.tools.nightmare_todo_list.execute({}, ctx)
       assert.deepEqual(titles(before), ["a:pending", "b:pending", "c:pending"])
@@ -163,7 +167,8 @@ async function main() {
       await b.tools.nightmare_todo_status.execute({ id: aId, status: "doing" }, ctx)
       await b.tools.nightmare_todo_status.execute({ id: aId, status: "done", evidence: "wired" }, ctx)
 
-      const fork = await b.tools.nightmare_todo_fork.execute({}, ctx)
+      // forkConfirm defaults on: the tool needs the user-confirmed `confirm: true`.
+      const fork = await b.tools.nightmare_todo_fork.execute({ confirm: true }, ctx)
       assert.equal(fork.sessionID, "ses_fork_edits")
       assert.deepEqual(fork.todos.map((t) => `${t.title}:${t.done}`), ["a:true", "b:false"])
 
@@ -202,10 +207,10 @@ async function main() {
       await b.tools.nightmare_todo_create.execute({ objective: "x", items: ["a"] }, ctx)
 
       await b.tools.nightmare_todo_add.execute({ title: "b" }, ctx)
-      await b.tools.nightmare_todo_fork.execute({}, ctx) // snapshot: a,b
+      await b.tools.nightmare_todo_fork.execute({ confirm: true }, ctx) // snapshot: a,b
 
       await b.tools.nightmare_todo_add.execute({ title: "c" }, ctx)
-      await b.tools.nightmare_todo_fork.execute({}, ctx) // snapshot: a,b,c
+      await b.tools.nightmare_todo_fork.execute({ confirm: true }, ctx) // snapshot: a,b,c
 
       await b.tools.nightmare_todo_add.execute({ title: "d" }, ctx)
       await b.tools.nightmare_todo_rollback.execute({}, ctx)

@@ -24,6 +24,10 @@ export interface SessionUsageLike {
   parentID?: string | null
   tokens?: SessionTokenBucketsLike | null
   cost?: number | null
+  /** Host session title (optional; read by the fork/session-structure view). */
+  title?: string
+  /** Native host fork source (Session.Info.fork.sessionID), when the host reports it. */
+  forkSessionID?: string | null
 }
 
 export interface SubtreeUsage {

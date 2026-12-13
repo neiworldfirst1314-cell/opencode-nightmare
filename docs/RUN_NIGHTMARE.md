@@ -10,6 +10,10 @@ requirement / expectedOutcome ≤ 2000 字、gaps ≤ 20 条 × 500 字、runID 
 
 ## 1. 流程（用户已确认）
 
+> `forkConfirm`（默认开启）对手动路径的要求：`nightmare_run start` / `nightmare_todo_fork`
+> 必须传 `confirm: true`。`/run_nightmare` 由用户主动调用，**调用本身即视为同意**，模型可
+> 直接传 `confirm: true`（详见 §9）。
+
 ```
 用户输入 /run_nightmare
    │ ① start：先 fork 备份当前会话（复用 forkSession：todo 快照 + usage 快照语义，
@@ -114,11 +118,11 @@ Assesser 车道口径差异注意：`assesser.ts` 的 `isBudgetSufficientForAsse
 
 ## 6. `nightmare_run` 工具 ops（`createRunNightmareTool`）
 
-状态经 args 进出；`run` 可省略——优先用显式传入的完整 `RunRecord`，缺省或结构不完整时回退该会话台账（`index.ts` 的 `runBySession`，经 `deps.getRun(sid)` 注入）。显式 `run.runID` 与台账不一致一律拒绝（防跨 run 串用）。闭包内无全局缓存。
+`run` 可省略。插件始终读取当前会话台账，显式传入的 `run` 只用于核对身份，不能用旧对象覆盖新阶段或恢复失效的验收报告。关闭清单、实际回滚或在终态追加事项后，需重新 `start`。仅未接入台账的独立调用方可用完整 `RunRecord` 传递状态。
 
 | op | 参数 | 返回 |
 |---|---|---|
-| `start` | （无，`sessionID` 取 ctx） | `{ run, acceptPrompt }` |
+| `start` | `confirm?: boolean`（`forkConfirm` 开启时必须为 `true`） | `{ run, acceptPrompt }`（未确认即抛错，不建 run） |
 | `accept` | `run?, requirement, expectedOutcome, todoObjective` | `{ run }`（stage:working；真实列表校验失败即抛错） |
 | `compare` | `run?, match, gaps` | `{ run, compare, decision, budget, stale:false }`（先验真实列表已清空且绑定有效，落子已执行） |
 | `resume` | `run?` | `{ run }`（fixing→working） |
@@ -189,6 +193,9 @@ tools.nightmare_run = createRunNightmareTool({
 
 - `node_modules/.bin/tsc --noEmit -p tsconfig.json`：**已执行，通过**（含 `src/tui.tsx`）。
 - 聚焦测试：编译真实 `pipeline.ts + todo.ts` 到 /tmp 后跑，覆盖「未清空 compare 被拒且 stage 不变 / 清空后 compare 正常 / report 不能凭调用方 pass 伪造 / record 与调用方不一致被标记 / accept objective 不符或列表缺失被拒 / 正常 run 全程 stale=false、objective 替换后 stale=true」；临时产物已删。
+- fork 确认门：`node scripts/fork-confirm-regression.test.mjs`（纯逻辑 + `buildNightmare` 接线），
+  覆盖「默认开启 / env+配置关闭 / pending→yes 建 run / no+cancel 不建 / 无表单 API 不静默 fork /
+  `start` 无 confirm 被拒、有 confirm 通过」。
 - 未启动任何实例/进程，无 swap 操作（按任务约束）。
 
 ## 9. 自动模式与会话级开关（`src/index.ts` 接线，已完成）
@@ -196,17 +203,56 @@ tools.nightmare_run = createRunNightmareTool({
 **自动模式**（`autoRun`，默认 `true`；`NIGHTMARE_AUTO_RUN=0` 或配置 `"autoRun": false` 关闭）
 只对**新 root 会话**生效，接线点全在 `src/index.ts`：
 
-1. `session.created` 事件且 `data.parentID` 为空 → `beginAutoRun(cfg, sid)`：
-   `openRun(sid, forkTodoSession(cfg, sid))` 建 `forked` 台账，并把 `sid` 放入
-   `autoRunPending`（≤50 上限，FIFO 淘汰）。子会话（subagent）一律跳过。
-2. `ctx.session.hook("context")` → `takeAutoRunPrompt(sid)` 一次性消费：把
+1. `session.created` 事件且 `data.parentID` 为空 → `requestAutoRunFork(sid)`：
+   - `forkConfirm` 关闭（`"forkConfirm": false` 或 `NIGHTMARE_FORK_CONFIRM=0/false/no/off`）→
+     直接 `beginAutoRun`：`openRun(sid, forkTodoSession(cfg, sid))` 建 `forked` 台账，并把
+     `sid` 放入 `autoRunPending`（≤50 上限，FIFO 淘汰）。子会话（subagent）一律跳过。
+   - `forkConfirm` 开启（默认）→ 只创建一次布尔确认表单（标题
+     `Nightmare: 是否为本会话 fork？`，字段 key `fork`，`default: true`），把
+     `formID → sessionID` 记进 ≤50 条 LRU；**此时不建 run**。
+     表单 ID 是确定性的（`frm_fork_<sessionID>`）：宿主可能为同一请求加载多个
+     插件实例，所有实例都会收到 `session.created`；固定 ID 让宿主的重复校验成为
+     跨实例锁（首个 create 成功，其余 409 视为“已在询问”），不会弹多张确认框。
+2. `form.replied` 且 `answer.fork === true`、且事件 `sessionID` 与该表单登记的会话一致 →
+   才 `beginAutoRun` 建台账；`false` / `form.cancelled` / 会话不一致 → 丢弃登记、不 fork。
+3. 宿主没有 `session.form.create`、或 `create` 抛错/返回空 id → **不静默 fork**：把该会话
+   标记为 “prompted”，`takeAutoRunPrompt` 返回一条一次性 in-band 指令
+   （“先向用户确认是否 fork，用户明确同意后才 fork”），模型据此征得同意后再调
+   `nightmare_run start` / `nightmare_todo_fork`（`confirm: true`）。
+4. `ctx.session.hook("context")` → `takeAutoRunPrompt(sid)` 一次性消费：把
    `buildAcceptPrompt(runID)` 追加到**出站 system prompt**（`system.push`），用户可见的
    `prompt.text` 保持原样（不刷屏）。**只要 run 仍为 `forked`，每条新的用户消息都会经
    `rearmAutoRunPrompt` 重新挂起**一次，所以首条问候不会把提示烧掉；`accept` 后（`working`）
    自动停止。仅当宿主没有 `context` hook 时，才降级为 `prompt.text` 末尾追加。宿主两者都无时
-   只建台账、不注入（降级为手动 `/run_nightmare`）。
-3. 台账仍是内存态：重启清零、超 50 会话 LRU 淘汰；`autoRun` 关闭时 `session.created`
+   只给 in-band 指令（表单也不可用时）或只保留已建的台账。
+5. 台账仍是内存态：重启清零、超 50 会话 LRU 淘汰；`autoRun` 关闭时 `session.created`
    不产生任何副作用。
+6. `nightmare_session_control` 的 `disable` 会清掉该会话的 run 台账、待注入提示和待确认
+   表单/fallback 标记（并尽力 `form.cancel`）；`enable` 至少清掉待确认状态，旧表单的回复
+   到达时按 unknown 丢弃、不会 fork。
+
+**手动路径的硬门**（`forkConfirm` 开启时）：
+
+- `nightmare_run start`：必须 `confirm === true`，否则抛错并说明“需要用户确认”，不建 run；
+- `nightmare_todo_fork`：同样必须 `confirm === true`；
+- `/run_nightmare` 是用户主动触发的命令，**用户调用即视为同意**，模型可以在确认后传
+  `confirm: true`（见 `commands/run_nightmare.md`）。
+- **子代理会话永不 fork**：`nightmare_todo_fork` / `nightmare_run start` 在子会话直接拒绝；
+  `nightmare_todo_create` 仍可建 todo 列表，但不拍快照（`forked:false`）。子会话判定优先用
+  `session.created` 的 parentID 表，未命中时以宿主 `session.get` 的 parentID 兜底并缓存。
+- **隐式快照也要用户同意**：`nightmare_todo_create` 只在 `forkConfirm` 关闭、本会话已被用户
+  确认（表单 yes / 手动 `confirm:true`）、或本次显式传 `confirm:true` 时才拍 pre-create 快照；
+  否则只建列表并返回 `forked:false`。
+
+## 10. 给用户看的 fork 结构（只读）
+
+- TUI 侧栏新增 **Fork** 区块（`src/tui.tsx`）：显示 fork 快照（时间、todo done/total、tokens/usd）、
+  run stage/runID、会话树节点数；点 `view` 弹出完整结构（父/子/原生 fork 来源，当前会话标记）。
+- 同一份数据有两个入口：
+  - RPC `fork.view { sessionID } → { ok:true, view: ForkView }`（TUI 用）；
+  - 只读工具 `nightmare_fork_view`（模型/脚本用，只看当前会话）。
+- `ForkView` 字段：`sessionID/isSubagent/parentID/fork{hasFork,runID,stage,takenAt,todoTotal,todoDone,tokens,usd,truncated}/tree[{id,short,title,parentID,forkSessionID,depth,current,subagent}]/truncated/note`。
+- 纯逻辑在 `src/fork-view.ts`：树按 `parentID` + 原生 `fork.sessionID` 两种边构建，防环、≤50 节点、诚实 note。
 
 **会话级开关**：`nightmare_session_control { op: "disable" | "enable" | "status" }`
 （TUI 走 RPC `session.set { sessionID, disabled }`，状态来自 `status.get` 的 `disabled`）。

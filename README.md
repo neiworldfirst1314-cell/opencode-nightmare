@@ -82,7 +82,8 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 | `permissions.mode` | `sandbox` | 全局权限开关：`sandbox`（默认，外部工具 advisory warn）/`full`（普通工具不拦截）；denylist 破坏性指令（`rm -rf /`、`mkfs`、`dd`、fork 炸弹、包管理器装/更、`/etc /boot /sys /proc` 写、`chmod -R 777 /` 等 13 项，见 `docs/PERMISSIONS.md`）在 `before` 门首行强制拒绝，`full` 也绕不过 |
 | `autoCommit` | `false` | 默认不提交；`true` 才注册自主提交工具，且不绕过预算/禁用 |
 | `profileAutoCollect` | `false` | 工具结果文本自动记入偏好片段缓冲（默认关，避免测试日志/命令输出污染 mirror；`NIGHTMARE_PROFILE_AUTOCOLLECT=1` 可开） |
-| `autoRun` | `true` | 新 root 会话自动建 run 台账，并将接收提示一次性注入出站 system prompt（用户可见文本不变；子会话跳过；`NIGHTMARE_AUTO_RUN=0` 可关） |
+| `autoRun` | `true` | 新 root 会话自动建 run 台账，并将接收提示一次性注入出站 system prompt（用户可见文本不变；子会话跳过；`NIGHTMARE_AUTO_RUN=0` 可关）。是否先征得用户同意见 `forkConfirm` |
+| `forkConfirm` | `true` | fork 前先让用户确认（子代理会话永不 fork；`nightmare_todo_create` 的隐式快照也只在确认后执行）：`session.created` 只创建一次布尔表单（字段 `fork`，固定 form id 按会话去重，多实例也不会重复弹窗），用户答“是”后才建 run 台账；拒绝/取消不 fork。宿主没有表单 API 时不静默 fork，改为在 system prompt 里提示模型先问用户。手动 `nightmare_run start` / `nightmare_todo_fork` 也须 `confirm:true`。`NIGHTMARE_FORK_CONFIRM=0/false/no/off` 或配置 `"forkConfirm": false` 恢复旧的静默 fork |
 | `subagentConcurrency` | `5` | 同时**运行**的子代理上限（1..5）；不是总量上限，槽位释放后可继续开。host/OMO 若限制更低，以更低者为准 |
 | `mirror.model` | 未设 | Mirror 专用模型 `providerID/modelID`；设置后用一个嵌套子会话执行（会话树可见），缺省继承会话模型、不建子会话 |
 | `orchestratorPersona` | `""` | 只注入 `orchestrator` agent 的 system prompt（`session.hook("context")`，出站生效、不写历史；≤4000 字，超限拒绝不截断） |
@@ -92,8 +93,8 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
 
 ## 使用
 
-- 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar`（server 侧自定义只读工具，返回 settings/todo/tokens/compacts 四段 JSON 视图；**不是** TUI 原生侧栏，原生侧栏见 `src/tui.tsx`） / `nightmare_quota`（只读 quota 缓存：provider 余额/配额，无网络/无写入，见 `docs/QUOTA.md`） / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork` / `nightmare_todo_rollback`；画像工具：`nightmare_persona_get/set` / `nightmare_prefs_get/append/merge` / `nightmare_profile_distill`（collect/pending/clear，超限拒绝+精简提示） / `nightmare_mirror`（画像总结 plan/apply，写经 setPersona/mergePrefs 受控回写）；写工具（需 `confirm:true` 显式授权 + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
-- 流程台账与时钟：`nightmare_run`（start/accept/compare/resume/report，纯数据台账；todo 清空时 run 内走 needs-assess，非 run 沿旧自动验收） / `nightmare_clock_set` / `nightmare_clock_get` / `nightmare_clock_clear`（`Date.now()` 存 deadline，查询时现算；覆盖写须 `confirm:true`；超时只报告，是否停由 budget/assess 门决定；进程重启清零）。
+- 只读工具（开箱即用）：`nightmare_git_status` / `nightmare_git_diff` / `nightmare_git_log` / `nightmare_file_list` / `nightmare_file_read` / `nightmare_session_list` / `nightmare_session_read` / `nightmare_sidebar`（server 侧自定义只读工具，返回 settings/todo/tokens/compacts 四段 JSON 视图；**不是** TUI 原生侧栏，原生侧栏见 `src/tui.tsx`） / `nightmare_fork_view`（只读：fork 快照 + 本会话在宿主会话树中的父/子/原生 fork 结构；TUI 侧栏 Fork 区块同源） / `nightmare_quota`（只读 quota 缓存：provider 余额/配额，无网络/无写入，见 `docs/QUOTA.md`） / `nightmare_branch_list` / `nightmare_repo_read` / `nightmare_ci_preview` / `nightmare_todo_list`；验收与测试：`nightmare_assess` / `nightmare_testflight`；todo 写工具：`nightmare_todo_create` / `nightmare_todo_add` / `nightmare_todo_status` / `nightmare_todo_close` / `nightmare_todo_fork`（`forkConfirm` 开启时须 `confirm:true`） / `nightmare_todo_rollback`；画像工具：`nightmare_persona_get/set` / `nightmare_prefs_get/append/merge` / `nightmare_profile_distill`（collect/pending/clear，超限拒绝+精简提示） / `nightmare_mirror`（画像总结 plan/apply，写经 setPersona/mergePrefs 受控回写）；写工具（需 `confirm:true` 显式授权 + 私库校验）：`nightmare_branch_create` / `nightmare_repo_write` / `nightmare_ci_apply`。
+- 流程台账与时钟：`nightmare_run`（start/accept/compare/resume/report，纯数据台账；`forkConfirm` 开启时 `start` 须 `confirm:true`，`/run_nightmare` 由用户主动调用即可视为同意；todo 清空时 run 内走 needs-assess，非 run 沿旧自动验收） / `nightmare_clock_set` / `nightmare_clock_get` / `nightmare_clock_clear`（`Date.now()` 存 deadline，查询时现算；覆盖写须 `confirm:true`；超时只报告，是否停由 budget/assess 门决定；进程重启清零）。
 - 提交策略：默认只有 `nightmare_commit_preview`（展示 `status`+`diffstat` 供人批准，不提交）；`autoCommit:true` 才出现 `nightmare_commit`。
 - 子代理消耗：委派出的子代理是独立会话（`parentID`），宿主的父会话 `tokens` 不含它。nightmare 通过 `session.list` 沿 `parentID` 汇总整棵子树，叠加进预算门与侧栏（节流 15s，成功事件强制刷新）；`status.get` 额外返回 `subtree`，TUI 显示 `host <total> tok (+N sub)`。见 `docs/USAGE.md §3.2`。
 - 子代理清单注入：`context` hook 读宿主实时 agent 注册表（`agent.list()`），渲染成 `<Agents>` 段并**替换** OMO 硬编码的那份（只换真正的清单块；没有块就追加），告诉模型当前能委派给谁、各自用途。`agentsInjection:false` 可关闭。见 `docs/AGENTS_INJECTION.md`。
@@ -107,7 +108,8 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
   agent 名可用 `NIGHTMARE_ORCHESTRATOR_AGENT` 覆盖）。它**不同于**画像 `persona`
   （`nightmare_persona_*` 是用户画像，跟具体 agent 无关）。全局画像 `persona`
   会持久化到 `nightmare.config.json` 并在启动时回填，跨会话/重连共享。
-- 自动模式（`autoRun`，默认开）：`session.created` 时对 **root 会话**（有 `parentID` 的子会话一律跳过）自动建 `forked` run 台账；该会话在 run 仍为 `forked` 期间，每条**新的用户消息**都会把接收提示（`buildAcceptPrompt`）重新挂起一次并追加到**出站 system prompt**（`accept` 后停止，避免首条问候把提示烧掉），用户的可见消息文本保持原样。宿主缺 `context` hook 时才回退到 `prompt.text` 追加；两者都缺则只建台账、不注入。台账是内存态，重启清零。
+- fork 策略：**每次 fork 由用户决定**（表单答 yes 或手动 `confirm:true`）；**子代理会话永不 fork**（`nightmare_todo_fork` / `nightmare_run start` 直接拒绝，`nightmare_todo_create` 只建清单不拍快照）。TUI 侧栏的 **Fork** 区块显示快照时间/todo/用量、run stage/runID 和会话树，点 `view` 看完整结构。
+- 自动模式（`autoRun`，默认开）：`session.created` 时对 **root 会话**（有 `parentID` 的子会话一律跳过）先按 `forkConfirm` 征得同意——开启时（默认）只创建一个布尔确认表单（字段 `fork`），用户答“是”后才建 `forked` run 台账；拒绝/取消不建。之后该会话在 run 仍为 `forked` 期间，每条**新的用户消息**都会把接收提示（`buildAcceptPrompt`）重新挂起一次并追加到**出站 system prompt**（`accept` 后停止，避免首条问候把提示烧掉），用户的可见消息文本保持原样。宿主缺表单 API 或 `form.create` 失败时**不会**静默 fork，而是改为在出站 system prompt 挂一条一次性指令，要求模型先向用户确认、得到明确同意后再调 `nightmare_run start`（`confirm:true`）。宿主缺 `context` hook 时才回退到 `prompt.text` 追加；两者都缺则只给 in-band 指令、不注入。台账是内存态，重启清零。
 - 设置分层：**全局**设置（`/nightmare_settings_global` 或 `settings.set {scope:"global"}`）是持久化默认值，写入 `NIGHTMARE_CONFIG`（未设则 `<cwd>/nightmare.config.json`），新会话继承、重连不回退；**会话内**设置（默认 `scope:"session"`，`/nightmare-settings`）只覆盖当前会话，持久化到 state 文件（`~/.local/state/opencode/nightmare/sessions.json`，可用 `NIGHTMARE_SESSION_STATE` 覆盖），不写 `nightmare.config.json`；其他/新会话仍用全局值，重启后本会话的覆盖仍在。`settings.get` 接受 `{sessionID, scope}` 返回对应快照；`settings.set` 回包含 `scope`/`sessionID`/`persisted`/`configPath`。
 - 子代理并发：`subagentConcurrency`（1..5，默认 5）是**同时运行**上限，不是总量上限；通过 orchestrator system prompt 注入，跑完一个槽位可继续开，任务内总子代理数不封顶。
 - 会话级开关：`nightmare_session_control {op:"disable"|"enable"|"status"}` 可关掉单个会话的插件（预算/上下文门、Mirror、自动注入、其他 `nightmare_*` 工具全部停用），**破坏性 denylist 仍强制**；TUI 侧栏也有对应开关（RPC `session.set`，状态来自 `status.get` 的 `disabled`）。开关状态持久化，重启不会再自己变回“开启”。
@@ -138,6 +140,7 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
     预算/上下文门、Mirror、自动注入与其他 `nightmare_*` 工具全部停用，破坏性 denylist 仍强制；`/nightmare-on` 恢复。
   - `/budget-refresh`：清空**当前会话的预算消耗值**和 hard kill 标记，soft/hard 设定值不变；用 baseline 抵消 host 累计 token，所以刷新后不会立刻再次触发 hard。hard 被锁时也可用（RPC `budget.reset` 不经过预算门）。
   - `/nightmare-status`：当前会话的只读文本快照（侧栏隐藏时尤其有用）。
+  - `/nightmare-subagents`：也可点侧栏 `subagents` 或在 `Ctrl+P` 选 `Nightmare: open subagents`。直接按父会话 ID 查询，不过滤已完成、失败或中断的子会话。点击或回车进入，子会话中可选 `Back to parent` 返回。每次打开重新读取，时间为宿主记录的最后更新时间，并非连续执行时长。
   - `/nightmare_quota`：读取 `@slkiser/opencode-quota` 的本地缓存，展示 provider 余额/配额；
     无网络、无写入，显示真实缓存年龄（>6h 标 stale），空缓存如实提示。
   - `/nightmare-about`：配置/安全说明（RPC 不可用也可打开）。

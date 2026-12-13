@@ -131,6 +131,8 @@ export const NIGHTMARE_RPC = {
     },
     "settings.set": { input: settingsPatchSchema, output: anyObjectSchema },
     "status.get": { input: sessionOnlySchema, output: anyObjectSchema },
+    // Read-only: fork snapshot + where this session sits in the host session tree.
+    "fork.view": { input: sessionOnlySchema, output: anyObjectSchema },
     "session.set": { input: sessionToggleSchema, output: anyObjectSchema },
     "clock.set": { input: clockSetSchema, output: anyObjectSchema },
     "clock.clear": { input: sessionOnlySchema, output: anyObjectSchema },
@@ -153,6 +155,9 @@ export const NIGHTMARE_RPC = {
 } as const satisfies Rpc.PortableDefinition
 
 export type NightmareRpcId = typeof NIGHTMARE_RPC_ID
+
+// TUI-facing fork/session-structure view (types only; the builder is server-side).
+export type { ForkView, ForkSnapshotSummary, ForkTreeNode } from "./fork-view.js"
 
 // ---------------------------------------------------------------- shared snapshot types (both lanes; TUI validates at runtime)
 

@@ -47,6 +47,7 @@ import type { Rpc } from "@opencode/plugin/rpc"
 import { createEffect, createSignal, onMount } from "solid-js"
 import type { CumulativeUsageSnapshot, SettingsSnapshot, StatusSnapshot } from "./settings-rpc.js"
 import { liveQuotaRows, quotaSidebarRows } from "./quota-rows.js"
+import { sessionTokens } from "./subtree-usage.js"
 
 // ---------------------------------------------------------------- local types
 
@@ -70,6 +71,46 @@ type SettingKey =
 type ModelUsage = StatusSnapshot["models"][number]
 type Phase = "idle" | "loading" | "ready" | "error"
 type Color = string | RGBA | undefined
+
+/**
+ * Read-only fork/session-structure view (mirrors the server's `fork.view`
+ * payload; declared locally so the TUI bundle never imports server runtime).
+ */
+interface ForkTreeNode {
+  id: string
+  short: string
+  title: string
+  parentID: string | null
+  forkSessionID: string | null
+  depth: number
+  current: boolean
+  subagent: boolean
+}
+interface ForkView {
+  sessionID: string
+  isSubagent: boolean
+  parentID: string | null
+  fork: {
+    hasFork: boolean
+    runID: string | null
+    stage: string | null
+    takenAt: string | null
+    todoTotal: number
+    todoDone: number
+    tokens: number
+    usd: number
+    truncated: boolean
+  }
+  tree: ForkTreeNode[]
+  truncated: boolean
+  note: string
+}
+interface ForkCacheEntry {
+  phase: Phase
+  view: ForkView | null
+  error: string
+  at: number
+}
 
 interface SessionCache {
   phase: Phase
@@ -135,6 +176,8 @@ interface TuiCache {
   sessions: Record<string, SessionCache>
   settings: SettingsCache
   quota: QuotaCache
+  /** Fork/session-structure view per session (`fork.view`). */
+  forks: Record<string, ForkCacheEntry>
 }
 
 interface Limit {
@@ -154,6 +197,7 @@ interface SettingsSetReply {
 interface RpcApi {
   statusGet: (sessionID: string) => Promise<unknown>
   /** Optional capabilities: absence is reported as unavailable, not faked. */
+  forkView: ((sessionID: string) => Promise<unknown>) | null
   settingsGet: ((input?: unknown) => Promise<unknown>) | null
   settingsSet: ((patch: Record<string, unknown>) => Promise<unknown>) | null
   sessionSet: ((sessionID: string, disabled: boolean) => Promise<unknown>) | null
@@ -185,6 +229,7 @@ function emptyCache(): TuiCache {
     sessions: {},
     settings: { phase: "idle", snapshot: null, error: "", at: 0, sid: "", scope: "session" },
     quota: { phase: "idle", state: null, error: "", at: 0 },
+    forks: {},
   }
 }
 
@@ -215,6 +260,16 @@ const NIGHTMARE_RPC = {
       output: { type: "object" },
     },
     "status.get": {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" } },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+    // Read-only fork snapshot + host session tree (sidebar "Fork" section).
+    "fork.view": {
       input: {
         type: "object",
         properties: { sessionID: { type: "string" } },
@@ -282,6 +337,7 @@ function rpcOf(context: Plugin.Context): RpcApi | null {
     const rpc = client.rpc(NIGHTMARE_RPC)
     const statusGet = rpc["status.get"]
     if (typeof statusGet !== "function") return null
+    const forkView = rpc["fork.view"]
     const settingsGet = rpc["settings.get"]
     const settingsSet = rpc["settings.set"]
     const sessionSet = rpc["session.set"]
@@ -292,6 +348,11 @@ function rpcOf(context: Plugin.Context): RpcApi | null {
     return {
       statusGet: (sessionID: string) =>
         (statusGet as (input: unknown) => Promise<unknown>)({ sessionID }),
+      forkView:
+        typeof forkView === "function"
+          ? (sessionID: string) =>
+              (forkView as (input: unknown) => Promise<unknown>)({ sessionID })
+          : null,
       settingsGet:
         typeof settingsGet === "function"
           ? (input?: unknown) => (settingsGet as (input?: unknown) => Promise<unknown>)(input ?? {})
@@ -357,6 +418,49 @@ function clip(text: unknown, max: number): string {
 function shortSid(sessionID: string): string {
   const s = String(sessionID ?? "")
   return s ? `…${s.slice(-4)}` : "…"
+}
+
+/** Short run id for narrow rows (`run_mxk…2rg2`). */
+function shortRunID(runID: string): string {
+  const s = String(runID ?? "")
+  if (s.length <= 10) return s
+  return `${s.slice(0, 7)}…${s.slice(-4)}`
+}
+
+/** ISO time → `MM-DD HH:MM`; unparseable input is reported as unknown. */
+function fmtForkTime(iso: string | null): string {
+  if (!iso) return ""
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ""
+  const p = (n: number): string => String(n).padStart(2, "0")
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/** Full tree text for the dialog (indented by relative depth). */
+function forkTreeText(view: ForkView): string {
+  const lines: string[] = []
+  const f = view.fork
+  lines.push(
+    f.hasFork
+      ? `fork: ${fmtForkTime(f.takenAt) || "time unknown"} · todo ${fmtInt(f.todoDone)}/${fmtInt(f.todoTotal)} · ${compactNumber(f.tokens)} tok · ${fmtUsd(f.usd)}`
+      : "fork: not forked",
+  )
+  if (f.runID) lines.push(`run: ${f.stage ?? "?"} · ${shortRunID(f.runID)}`)
+  if (f.truncated) lines.push("snapshot: truncated (todo/config over the cap)")
+  lines.push("")
+  const base = view.tree.length > 0 ? Math.min(0, ...view.tree.map((n) => n.depth)) : 0
+  for (const node of view.tree) {
+    const indent = "  ".repeat(Math.max(0, node.depth - base))
+    const marks = [
+      node.current ? "← current" : "",
+      node.forkSessionID ? "fork" : "",
+      node.subagent ? "subagent" : "",
+    ].filter(Boolean).join(" · ")
+    lines.push(`${indent}${node.short} ${node.title || "(untitled)"}${marks ? `  [${marks}]` : ""}`)
+  }
+  if (view.truncated) lines.push("… tree truncated (50 nodes)")
+  if (view.note) lines.push("", view.note)
+  return lines.join("\n")
 }
 
 function errorText(err: unknown): string {
@@ -896,6 +1000,60 @@ function parseStatusReply(
   return { ok: true, snapshot }
 }
 
+/** Strict parse of `fork.view` → local view. Malformed nodes are dropped. */
+function parseForkView(raw: unknown): ForkView | null {
+  if (!isRecord(raw)) return null
+  const f = isRecord(raw.fork) ? raw.fork : null
+  if (!f) return null
+  const treeRaw = Array.isArray(raw.tree) ? raw.tree : []
+  const tree: ForkTreeNode[] = []
+  for (const node of treeRaw) {
+    if (!isRecord(node)) continue
+    const id = typeof node.id === "string" ? node.id : ""
+    if (!id) continue
+    tree.push({
+      id,
+      short: typeof node.short === "string" && node.short ? node.short : `…${id.slice(-4)}`,
+      title: typeof node.title === "string" ? node.title : "",
+      parentID: typeof node.parentID === "string" ? node.parentID : null,
+      forkSessionID: typeof node.forkSessionID === "string" ? node.forkSessionID : null,
+      depth: typeof node.depth === "number" && Number.isFinite(node.depth) ? Math.trunc(node.depth) : 0,
+      current: node.current === true,
+      subagent: node.subagent === true,
+    })
+  }
+  return {
+    sessionID: typeof raw.sessionID === "string" ? raw.sessionID : "",
+    isSubagent: raw.isSubagent === true,
+    parentID: typeof raw.parentID === "string" ? raw.parentID : null,
+    fork: {
+      hasFork: f.hasFork === true,
+      runID: typeof f.runID === "string" && f.runID ? f.runID : null,
+      stage: typeof f.stage === "string" && f.stage ? f.stage : null,
+      takenAt: typeof f.takenAt === "string" && f.takenAt ? f.takenAt : null,
+      todoTotal: finiteNonNegative(f.todoTotal) ?? 0,
+      todoDone: finiteNonNegative(f.todoDone) ?? 0,
+      tokens: finiteNonNegative(f.tokens) ?? 0,
+      usd: typeof f.usd === "number" && Number.isFinite(f.usd) && f.usd > 0 ? f.usd : 0,
+      truncated: f.truncated === true,
+    },
+    tree,
+    truncated: raw.truncated === true,
+    note: typeof raw.note === "string" ? raw.note : "",
+  }
+}
+
+function parseForkReply(
+  raw: unknown,
+): { ok: true; view: ForkView } | { ok: false; error: string } {
+  if (!isRecord(raw)) return { ok: false, error: "RPC returned a non-object fork reply" }
+  if (raw.ok === false) return { ok: false, error: rpcFailure(raw) }
+  if (raw.ok !== true) return { ok: false, error: "fork.view reply is missing ok:true" }
+  const view = parseForkView(raw.view)
+  if (!view) return { ok: false, error: "fork.view returned an unreadable view" }
+  return { ok: true, view }
+}
+
 /**
  * Strict parse of `quota.get {json:true}` → sidebar view.
  * Malformed providers/entries are dropped, never zero-filled; a reply that is
@@ -1128,6 +1286,10 @@ interface Runtime {
   settingsSnapshot: () => SettingsSnapshot | null
   settingsError: () => string
   statusError: (sessionID: string) => string
+  /** Fork snapshot + session tree (read-only). Missing RPC degrades to null. */
+  forkView: (sessionID: string, force: boolean) => Promise<ForkView | null>
+  forkViewOf: (sessionID: string) => ForkCacheEntry | null
+  forkViewError: (sessionID: string) => string
   storeSettings: (snapshot: SettingsSnapshot, sessionID?: string) => void
   /** Patch only the server-confirmed per-session switch (no fake full re-read). */
   storeSessionDisabled: (sessionID: string, disabled: boolean) => void
@@ -1276,6 +1438,69 @@ function createRuntime(
     statusInflight.set(sid, run)
     void run.finally(() => {
       if (statusInflight.get(sid) === run) statusInflight.delete(sid)
+    })
+    return run
+  }
+
+  // ---- fork view (read-only; one cache entry per session) -----------------
+  const forkInflight = new Map<string, Promise<ForkView | null>>()
+  const forkOf = (sessionID: string): ForkCacheEntry | null => {
+    const forks = cache.forks ?? {}
+    return forks[String(sessionID ?? "")] ?? null
+  }
+  const writeFork = (sessionID: string, entry: ForkCacheEntry): void => {
+    if (disposed) return
+    try {
+      setCache((draft) => {
+        if (!draft.forks) draft.forks = {}
+        draft.forks[String(sessionID ?? "")] = entry
+      })
+    } catch {
+      /* store disposed / hot reload */
+    }
+  }
+  const loadFork = (sessionID: string, force: boolean): Promise<ForkView | null> => {
+    const sid = String(sessionID ?? "")
+    if (!sid) return Promise.resolve(null)
+    const existing = forkInflight.get(sid)
+    if (existing) return existing
+    const current = forkOf(sid)
+    if (!force && current && current.at > 0 && Date.now() - current.at < STATUS_REFRESH_MIN_MS) {
+      return Promise.resolve(current.view)
+    }
+    const rpc = rpcOf(context)
+    if (!rpc || !rpc.forkView) {
+      const error = rpc ? "fork RPC unavailable on this server" : "server RPC unavailable (client.rpc missing)"
+      writeFork(sid, { phase: "error", view: current?.view ?? null, error, at: Date.now() })
+      return Promise.resolve(current?.view ?? null)
+    }
+    const forkCall = rpc.forkView
+    const run = (async (): Promise<ForkView | null> => {
+      try {
+        const reply = parseForkReply(await forkCall(sid))
+        if (!reply.ok) {
+          writeFork(sid, { phase: "error", view: current?.view ?? null, error: reply.error, at: Date.now() })
+          return current?.view ?? null
+        }
+        if (reply.view.sessionID !== sid) {
+          writeFork(sid, {
+            phase: "error",
+            view: current?.view ?? null,
+            error: "server returned a fork view for a different session",
+            at: Date.now(),
+          })
+          return current?.view ?? null
+        }
+        writeFork(sid, { phase: "ready", view: reply.view, error: "", at: Date.now() })
+        return reply.view
+      } catch (err) {
+        writeFork(sid, { phase: "error", view: current?.view ?? null, error: errorText(err), at: Date.now() })
+        return current?.view ?? null
+      }
+    })()
+    forkInflight.set(sid, run)
+    void run.finally(() => {
+      if (forkInflight.get(sid) === run) forkInflight.delete(sid)
     })
     return run
   }
@@ -1451,6 +1676,9 @@ function createRuntime(
     },
     settingsError: () => cache.settings.error,
     statusError: (sessionID: string) => cache.sessions[String(sessionID ?? "")]?.error ?? "",
+    forkView: (sessionID: string, force: boolean) => loadFork(sessionID, force),
+    forkViewOf: (sessionID: string) => forkOf(sessionID),
+    forkViewError: (sessionID: string) => forkOf(sessionID)?.error ?? "",
     storeSettings: (snapshot: SettingsSnapshot, sessionID?: string) => {
       const sid = String(sessionID ?? cache.settings.sid ?? "")
       writeSettings({ phase: "ready", snapshot, error: "", at: Date.now(), sid, scope: "session" })
@@ -2126,6 +2354,52 @@ function aboutMessage(): string {
   )
 }
 
+// Independent of the native active-only picker, tool metadata and Nightmare RPC.
+async function openSubagents(runtime: Runtime, sid = runtime.currentSessionID()): Promise<void> {
+  if (!sid) return toast(runtime, "Open a session first.", "info")
+  const { client, ui, data } = runtime.context
+  const cursors: string[] = []
+  try {
+    for (;;) {
+      const cursor = cursors.at(-1)
+      const [page, active] = await Promise.all([
+        client.session.list({ parentID: sid, limit: 50, ...(cursor ? { cursor } : {}) }),
+        client.session.active?.().catch(() => undefined),
+      ])
+      if (runtime.currentSessionID() !== sid) return
+      const children = page.data.filter((s) => s.parentID === sid && s.id && s.id !== sid)
+      const parent: string | undefined = data.session.get(sid)?.parentID
+      const next = page.cursor?.next
+      const options = children.map((s) => {
+        const state = active?.[s.id]?.type === "running" ? "running"
+          : active ? s.outcome ?? "idle" : s.outcome ? `last: ${s.outcome}` : "unknown"
+        const updated = new Date(s.time.updated).toLocaleString()
+        const tokens = s.tokens ? `${compactNumber(sessionTokens(s.tokens))} tok` : ""
+        return {
+          title: `${s.agent || "Subagent"} · ${state} · ${shortSid(s.id)}`,
+          description: clip((s.title || "").replace(/\s+/g, " "), 64),
+          footer: [tokens, updated].filter(Boolean).join(" · "),
+          value: s.id,
+        }
+      })
+      if (parent && parent !== sid) options.push({ title: "Back to parent", description: shortSid(parent), footer: "", value: parent })
+      if (cursor) options.push({ title: "Previous page", description: "", footer: "", value: "prev" })
+      if (next && !cursors.includes(next)) options.push({ title: "Next page", description: "", footer: "", value: "next" })
+      if (!options.length) return toast(runtime, "No direct subagents in this session.", "info")
+      const choice = await ui.dialog.select({ title: "Nightmare · Subagents", options })
+      if (!choice || runtime.currentSessionID() !== sid) return
+      if (choice === "next" && next) { cursors.push(next); continue }
+      if (choice === "prev") { cursors.pop(); continue }
+      if (choice === parent || children.some((s) => s.id === choice)) {
+        ui.router.navigate({ type: "session", sessionID: choice })
+      }
+      return
+    }
+  } catch {
+    toast(runtime, "Could not open subagents. Check the OpenCode connection and retry.", "error")
+  }
+}
+
 async function openSettingsDialog(
   runtime: Runtime,
   sessionID?: string,
@@ -2257,6 +2531,7 @@ async function refreshCurrent(runtime: Runtime, sessionID: string | undefined): 
     statusPromise,
     runtime.settings(true, sid),
     runtime.quota(true),
+    sid ? runtime.forkView(sid, true) : Promise.resolve(null),
   ])
   const ok = (!sid || status !== null) && settings !== null
   if (ok) {
@@ -2557,6 +2832,8 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
       // Settings are session-effective now: switching sessions must refetch,
       // otherwise the sidebar would show another session's overrides.
       void props.runtime.settings(true, sid)
+      // Fork snapshot + session tree for this session (read-only).
+      void props.runtime.forkView(sid, true)
     }
   })
 
@@ -2674,6 +2951,8 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
     const s = session()
     const snap = snapshot()
     const conn = connection(th)
+    const forkEntry = runtime.forkViewOf(props.sessionID)
+    const fv = forkEntry?.view ?? null
 
     rows.push(
       <Row
@@ -2691,6 +2970,15 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
         onActivate={() => {
           runAction(openSettingsDialog(runtime, props.sessionID))
         }}
+      />,
+      <Row
+        runtime={runtime}
+        theme={th}
+        label="subagents"
+        labelWidth={10}
+        value="all states"
+        action="open"
+        onActivate={() => runAction(openSubagents(runtime, props.sessionID))}
       />,
     )
 
@@ -2966,6 +3254,88 @@ function Sidebar(props: { runtime: Runtime; sessionID: string }): JSX.Element {
           }
         />,
       )
+      // Fork / session structure: one visible place for the fork snapshot and
+      // where this session sits in the host tree (parent / subagent / native fork).
+      rows.push(
+        <SectionHeader
+          theme={th}
+          compact={c}
+          label={c ? "FORK" : "FORK / SESSION TREE"}
+          hint={fv ? (fv.isSubagent ? "subagent" : fv.fork.hasFork ? "snapshot" : "off") : forkEntry ? "stale" : "sync"}
+        />,
+      )
+      if (!forkEntry) {
+        rows.push(
+          <text width="100%" wrapMode="none" truncate={true} fg={th.muted}>
+            {c ? "fork: loading…" : "fork: waiting for fork.view…"}
+          </text>,
+        )
+      } else if (!fv) {
+        rows.push(
+          <text width="100%" wrapMode="none" truncate={true} fg={th.error}>
+            {`fork ${clip(forkEntry.error || "unavailable", c ? 22 : 33)}`}
+          </text>,
+        )
+      } else {
+        const f = fv.fork
+        const viewTree = (): void => {
+          runAction(
+            context.ui.dialog.alert({
+              title: "Nightmare · fork / session structure",
+              message: forkTreeText(fv),
+            }),
+          )
+        }
+        rows.push(
+          <Row
+            runtime={runtime}
+            theme={th}
+            label={c ? "fork" : "fork"}
+            labelWidth={c ? 5 : 9}
+            value={
+              f.hasFork
+                ? c
+                  ? `${fmtForkTime(f.takenAt) || "?"} · ${fmtInt(f.todoDone)}/${fmtInt(f.todoTotal)}`
+                  : `${fmtForkTime(f.takenAt) || "time ?"} · todo ${fmtInt(f.todoDone)}/${fmtInt(f.todoTotal)} · ${compactNumber(f.tokens)} tok`
+                : fv.isSubagent
+                  ? "subagent · off"
+                  : "not forked"
+            }
+            valueColor={f.hasFork ? th.success : th.muted}
+            action="view"
+            onActivate={viewTree}
+          />,
+        )
+        rows.push(
+          <Row
+            runtime={runtime}
+            theme={th}
+            label={c ? "run" : "run"}
+            labelWidth={c ? 5 : 9}
+            value={f.runID ? `${f.stage ?? "?"} · ${shortRunID(f.runID)}` : "—"}
+            valueColor={f.runID ? th.text : th.muted}
+          />,
+        )
+        rows.push(
+          <Row
+            runtime={runtime}
+            theme={th}
+            label={c ? "tree" : "tree"}
+            labelWidth={c ? 5 : 9}
+            value={`${fmtInt(fv.tree.length)} node${fv.tree.length === 1 ? "" : "s"}${fv.truncated ? " · capped" : ""}`}
+            valueColor={th.text}
+            action="view"
+            onActivate={viewTree}
+          />,
+        )
+        if (forkEntry.error) {
+          rows.push(
+            <text width="100%" wrapMode="none" truncate={true} fg={th.warning}>
+              {`fork stale: ${clip(forkEntry.error, c ? 20 : 31)}`}
+            </text>,
+          )
+        }
+      }
       const cfg = settings()
       rows.push(
         <Row
@@ -3090,9 +3460,17 @@ export default Plugin.define({
       }),
       context.data.on("session.execution.succeeded", (event) => {
         void runtime.status(event.data.sessionID, true)
+        void runtime.forkView(event.data.sessionID, true)
       }),
       context.data.on("session.execution.failed", (event) => {
         void runtime.status(event.data.sessionID, true)
+        void runtime.forkView(event.data.sessionID, true)
+      }),
+      // Answering the fork form creates (or refuses) the snapshot: refresh the
+      // read-only Fork section immediately instead of waiting for a turn.
+      context.data.on("form.replied", (event) => {
+        const sid = event.data.sessionID
+        if (sid) void runtime.forkView(sid, true)
       }),
       context.data.on("session.compaction.ended", (event) => {
         void runtime.status(event.data.sessionID, true)
@@ -3103,6 +3481,20 @@ export default Plugin.define({
         if (sid) void runtime.status(sid, true)
       }),
     ]
+
+    // Child sessions open in composer mode, where the normal sidebar is hidden.
+    context.keymap.layer(() => ({
+      mode: "global",
+      commands: [{
+        id: "nightmare.subagents",
+        title: "Nightmare: open subagents",
+        description: "Browse direct child sessions, including completed, failed and interrupted tasks.",
+        group: "nightmare",
+        palette: true,
+        slash: { name: "nightmare-subagents" },
+        run: () => openSubagents(runtime),
+      }],
+    }))
 
     context.keymap.layer(() => ({
       commands: [
@@ -3287,6 +3679,7 @@ export default Plugin.define({
     // dialog/switch instead, so the command never becomes a chat message.
     // No mode: off while the "/" menu or a dialog is open (same as quota).
     const typedCommands = new Set([
+      "/nightmare-subagents",
       "/nightmare_settings_global",
       "/nightmare-settings-global",
       "/nightmare-settings",
@@ -3308,6 +3701,7 @@ export default Plugin.define({
             const typed = editor.plainText.trim()
             if (!typedCommands.has(typed)) return false
             editor.clear()
+            if (typed === "/nightmare-subagents") return openSubagents(runtime)
             if (
               typed === "/nightmare_settings_global" ||
               typed === "/nightmare-settings-global"

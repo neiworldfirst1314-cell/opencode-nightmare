@@ -142,6 +142,7 @@ async function main() {
     }),
   )
   process.env.NIGHTMARE_CONFIG = configPath
+  process.env.NIGHTMARE_SESSION_STATE = `${configPath}.state`
 
   const host = {
     session: { generate: async () => ({ text: "{}" }), context: async () => [] },
@@ -158,9 +159,51 @@ async function main() {
     built.tools.nightmare_todo_status.execute({ id, status, evidence }, ctx(sid))
   const todoClose = (sid) => built.tools.nightmare_todo_close.execute({}, ctx(sid))
 
+  async function clearedRun(sid) {
+    const { run: started } = await run(sid, { op: "start", confirm: true })
+    const todoObjective = `[run:${started.runID}] regression`
+    const { list } = await todoCreate(sid, todoObjective, ["test"])
+    const { run: working } = await run(sid, { op: "accept", requirement: "test", expectedOutcome: "pass", todoObjective })
+    const id = list.items[0].id
+    await todoSet(sid, id, "doing")
+    await todoSet(sid, id, "done", "checked")
+    return { working }
+  }
+
+  await test("compare respects the live per-session zero rework limit", async () => {
+    const sid = "ses_zero_rework"
+    await clearedRun(sid)
+    const changed = await built.rpcHandlers["settings.set"]({ sessionID: sid, scope: "session", maxFixRounds: 0 })
+    assert.equal(changed.ok, true)
+    const out = await run(sid, { op: "compare", match: false, gaps: ["unfinished"] })
+    assert.equal(out.run.stage, "stopped")
+    assert.equal(out.run.rounds, 0)
+  })
+
+  await test("echoing an earlier stage cannot reopen a completed run", async () => {
+    const sid = "ses_old_echo"
+    const { working } = await clearedRun(sid)
+    await run(sid, { op: "compare", match: true })
+    await assert.rejects(run(sid, { op: "compare", run: working, match: false, gaps: ["old"] }), /stage|working|done/i)
+    assert.equal((await run(sid, { op: "report", run: working })).report.pass, true)
+  })
+
+  for (const mutation of ["add", "close", "rollback"]) {
+    await test(`${mutation} invalidates a terminal verdict even with the full record`, async () => {
+      const sid = `ses_terminal_${mutation}`
+      await clearedRun(sid)
+      const terminal = await run(sid, { op: "compare", match: true })
+      if (mutation === "add") await built.tools.nightmare_todo_add.execute({ title: "more" }, ctx(sid))
+      if (mutation === "close") await todoClose(sid)
+      if (mutation === "rollback") await built.tools.nightmare_todo_rollback.execute({}, ctx(sid))
+      await assert.rejects(run(sid, { op: "report", run: terminal.run }), /no run|start first/i)
+    })
+  }
+
   await test("documented flow works without echoing the run object", async () => {
     const sid = "ses_run_flow"
-    const started = await run(sid, { op: "start" })
+    // forkConfirm defaults on: start needs the user-confirmed `confirm: true`.
+    const started = await run(sid, { op: "start", confirm: true })
     assert.equal(typeof started.run.runID, "string")
     assert.match(started.acceptPrompt, new RegExp(`\\[run:${started.run.runID}\\]`))
 
@@ -203,7 +246,7 @@ async function main() {
     await assert.rejects(run(sid, { op: "compare", match: true, gaps: [] }), /no run|start first|invalid RunRecord/i)
 
     await todoClose(sid)
-    const second = await run(sid, { op: "start" })
+    const second = await run(sid, { op: "start", confirm: true })
     const objective = `[run:${second.run.runID}] 第二轮`
     await todoCreate(sid, objective, ["a"])
     const accepted = await run(sid, {
@@ -217,7 +260,8 @@ async function main() {
 
   await test("a contradicting runID cannot hijack the session ledger", async () => {
     const sid = "ses_run_hijack"
-    const started = await run(sid, { op: "start" })
+    // forkConfirm defaults on: start needs the user-confirmed `confirm: true`.
+    const started = await run(sid, { op: "start", confirm: true })
     await assert.rejects(
       run(sid, {
         op: "compare",

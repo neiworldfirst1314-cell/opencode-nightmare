@@ -14,13 +14,21 @@ description: Start nightmare run ledger (fork backup, bind todo + expectedOutcom
 
 用户调用 `/run_nightmare` 时，按以下顺序执行（纯数据台账，不调模型、不起 agent）：
 
-> 自动模式（`autoRun`，默认开）下，新会话已自动建好 `forked` 台账，并在首条消息末尾
-> 注入过一次接收提示；此时可直接从「步骤 2」开始。手动 `nightmare_run start` 会
-> **重建**台账（覆盖同会话旧记录），已有绑定需要重新 accept。
+> **fork 确认**（`forkConfirm`，默认开启）：手动 `nightmare_run start` 与
+> `nightmare_todo_fork` 必须传 `confirm: true`，否则工具直接拒绝。用户主动调用本命令
+> **即视为已同意 fork**，因此模型可在调用 `start` 时直接传 `confirm: true`；
+> 若用户只是口头提到流程、并未调用命令，则先问清楚再 fork。
+> 自动模式（`session.created`）走的是表单确认：用户答“是”才会建好台账，见
+> `docs/RUN_NIGHTMARE.md §9`。
+
+> 自动模式（`autoRun`，默认开）下，新会话在用户确认 fork（`forkConfirm` 表单答“是”）
+> 后才会自动建好 `forked` 台账，并在随后一条消息注入接收提示；此时可直接从「步骤 2」
+> 开始。手动 `nightmare_run start`（传 `confirm: true`）会 **重建** 台账（覆盖同会话
+> 旧记录），已有绑定需要重新 accept。
 
 ## 1. 已自动 fork 备份（start）
 
-- 先调 `nightmare_run start` fork 备份当前会话（复用 `forkSession`：
+- 先调 `nightmare_run start`（`confirm: true`）fork 备份当前会话（复用 `forkSession`：
   todo 快照 + usage 快照语义，快照点在需求输入之前）。
 - 建 `RunRecord{ stage: forked }`，拿到 `runID` 后向用户输出本“接收提示”，
   等待用户输入正式需求（命令后附带的需求文本即需求；若无则向用户索取）。

@@ -6,11 +6,13 @@
 // 自主决策调度（planSchedule：按预算与任务类型选串/并行，总 agent 数 MAX_AGENTS=5 硬上限，超限排队）。
 //
 // 约束：纯函数 + 内存对象，无常驻、无定时器、无 IO、无 host 调用；
-// 仅 import type（assesser/testflight/usage 类型），无运行时依赖、无循环。
+// 除同仓纯逻辑模块 ../fork-confirm（fork 确认门，无 IO/无定时器）外，
+// 仅 import type（assesser/testflight/usage 类型），无外部运行时依赖、无循环。
 
 import type { AssesserFinding, AssesserVerdict } from "./assesser.js";
 import type { TestflightReport } from "./testflight.js";
 import type { UsageStats } from "../usage.js";
+import { requireForkConfirm } from "../fork-confirm.js";
 
 // ---------------------------------------------------------------- 并发上限（硬上限，任何调用方不得突破）
 
@@ -531,39 +533,33 @@ function assertRunRecord(run: unknown): asserts run is RunRecord {
 }
 
 /**
- * 解析本次 op 使用的 run：显式 run 优先（结构合法即用），否则回退到会话台账。
- * 显式 runID 与台账不一致 → 拒绝（防跨 run 串用 / 旧对象误用）。
- * 台账按 sessionID 存储，因此回退不会跨会话。
+ * 有会话台账时只用它的最新状态；回显对象仅用于核对身份，不能恢复已失效的结论。
+ * 未接入台账的独立调用方仍可显式传递 RunRecord。
  */
 function resolveRunRecord(
   deps: RunNightmareDeps,
   sessionID: string,
   provided: unknown,
 ): RunRecord {
-  const stored = typeof deps.getRun === "function" ? deps.getRun(sessionID) : null;
-  if (isRunRecordShape(provided)) {
-    if (stored && stored.runID !== provided.runID) {
-      throw new Error(
-        `nightmare run: runID "${provided.runID}" does not match the session ledger ` +
-        `"${stored.runID}" — refusing (fail-closed).`,
-      );
-    }
+  if (!deps.getRun) {
+    assertRunRecord(provided);
     return provided;
+  }
+  const stored = deps.getRun(sessionID);
+  if (!stored) throw new Error("nightmare run: no run in this session ledger — call start first.");
+  if (isRunRecordShape(provided) && provided.sessionID !== sessionID) {
+    throw new Error("nightmare run: run.sessionID 与当前会话不一致，拒绝跨会话操作。");
   }
   const hint = provided && typeof (provided as { runID?: unknown }).runID === "string"
     ? (provided as { runID: string }).runID
     : "";
-  if (stored && (!hint || hint === stored.runID)) return stored;
-  if (stored && hint !== stored.runID) {
+  if (hint && hint !== stored.runID) {
     throw new Error(
       `nightmare run: runID "${hint}" does not match the session ledger ` +
       `"${stored.runID}" — refusing (fail-closed).`,
     );
   }
-  throw new Error(
-    "nightmare run: no run in this session ledger — call start first " +
-    "(or pass the RunRecord returned by start/accept).",
-  );
+  return stored;
 }
 
 /**
@@ -760,7 +756,7 @@ export function cleanRunCompare(raw: { match?: unknown; gaps?: unknown }): RunCo
  */
 export function isRunBudgetSufficient(probe: RunBudgetProbe): boolean {
   try {
-    return (probe as RunBudgetProbe)?.verdict !== "stop";
+    return probe?.verdict === "ok" || probe?.verdict === "warn";
   } catch {
     return false;
   }
@@ -976,6 +972,20 @@ export interface RunNightmareDeps {
    * RunRecord（模型很容易漏传，system 提示也只写了 {match, gaps[]}）。
    */
   getRun?: (sessionID: string) => RunRecord | null;
+  /** Commit before returning to the event loop, in the same turn as validation. */
+  saveRun?: (run: RunRecord) => void;
+  maxFixRounds?: (sessionID: string) => number | undefined;
+  /**
+   * fork 确认开关（可选；缺省 false = 不设门，兼容旧调用方）。
+   * index.ts 注入 `(sid) => effectiveCfg(sid).forkConfirm !== false`：为 true 时
+   * `start` 必须显式传 `confirm: true`，否则拒绝（forkConfirm 默认开启）。
+   */
+  forkConfirm?: (sessionID: string) => boolean
+  /**
+   * 子会话判定（可选）。返回 true 时 `start` 直接拒绝：子代理会话永不 fork。
+   * index.ts 注入 `(sid) => isChildSession(sid)`（事件表 + 宿主 session.get 兜底）。
+   */
+  isSubagent?: (sessionID: string) => boolean | Promise<boolean>;
 }
 
 export interface RunNightmareToolDef {
@@ -1030,8 +1040,12 @@ export function createRunNightmareTool(deps: RunNightmareDeps): RunNightmareTool
   if (!deps || typeof deps.fork !== "function" || typeof deps.probe !== "function") {
     throw new Error("nightmare run: deps.fork / deps.probe are required.");
   }
+  const save = (run: RunRecord): RunRecord => {
+    deps.saveRun?.(run);
+    return run;
+  };
   return {
-    description: "run_nightmare 数据台账：start 建run并返回接收提示 / accept 绑定需求+expectedOutcome+todo / compare 登记模型对比并判定去向 / resume fix后回工作态 / report 终态机读报告。不调模型、不起agent。",
+    description: "run_nightmare 数据台账：start 建run并返回接收提示 / accept 绑定需求+expectedOutcome+todo / compare 登记模型对比并判定去向 / resume fix后回工作态 / report 终态机读报告。不调模型、不起agent。forkConfirm 开启时 start 必须传 confirm:true（先取得用户同意）。",
     args: {
       type: "object",
       properties: {
@@ -1043,6 +1057,7 @@ export function createRunNightmareTool(deps: RunNightmareDeps): RunNightmareTool
         match: { type: "boolean" },
         gaps: { type: "array", items: { type: "string" } },
         pass: { type: "boolean" },
+        confirm: { type: "boolean" },
       },
       required: ["op"],
     },
@@ -1050,7 +1065,13 @@ export function createRunNightmareTool(deps: RunNightmareDeps): RunNightmareTool
       const sid = typeof ctx?.sessionID === "string" && ctx.sessionID ? ctx.sessionID : "default";
       const op = (a as { op?: unknown }).op;
       if (op === "start") {
-        const run = openRun(sid, deps.fork(sid));
+        const child = typeof deps.isSubagent === "function" ? await deps.isSubagent(sid) === true : false;
+        if (child) {
+          throw new Error("nightmare run: subagent sessions never fork (only the user's own session can fork).");
+        }
+        const gated = typeof deps.forkConfirm === "function" ? deps.forkConfirm(sid) === true : false;
+        requireForkConfirm(gated, (a as { confirm?: unknown }).confirm, "nightmare_run start");
+        const run = save(openRun(sid, deps.fork(sid)));
         return { run, acceptPrompt: buildAcceptPrompt(run.runID) };
       }
       const run = resolveRunRecord(deps, sid, (a as { run?: unknown }).run);
@@ -1062,7 +1083,7 @@ export function createRunNightmareTool(deps: RunNightmareDeps): RunNightmareTool
         const todoState = readRunTodoState(deps, sid, "accept");
         const rev = typeof deps.revision === "function" ? deps.revision(sid) : todoState.revision;
         return {
-          run: acceptRequirement(run, runStr(a.requirement), runStr(a.expectedOutcome), runStr(a.todoObjective), rev, todoState),
+          run: save(acceptRequirement(run, runStr(a.requirement), runStr(a.expectedOutcome), runStr(a.todoObjective), rev, todoState)),
         };
       }
       if (op === "compare") {
@@ -1095,9 +1116,9 @@ export function createRunNightmareTool(deps: RunNightmareDeps): RunNightmareTool
           gaps: (a as { gaps?: unknown }).gaps,
         });
         const probe = deps.probe(sid);
-        const decision = decideRunAfterCompare(compare, isRunBudgetSufficient(probe), marked.rounds);
+        const decision = decideRunAfterCompare(compare, isRunBudgetSufficient(probe), marked.rounds, deps.maxFixRounds?.(sid));
         return {
-          run: applyRunDecision(marked, decision),
+          run: save(applyRunDecision(marked, decision)),
           compare,
           decision,
           budget: probe,
@@ -1105,7 +1126,7 @@ export function createRunNightmareTool(deps: RunNightmareDeps): RunNightmareTool
         };
       }
       if (op === "resume") {
-        return { run: resumeRunWork(run) };
+        return { run: save(resumeRunWork(run)) };
       }
       if (op === "report") {
         const probe = deps.probe(sid);

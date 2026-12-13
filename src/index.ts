@@ -79,6 +79,20 @@ import {
 } from "./agents/pipeline.js"
 import type { SessionFork, RestorePlan, RunRecord, RunTodoState } from "./agents/pipeline.js"
 import { createClockTools } from "./clock.js"
+import {
+  createForkConfirmTracker,
+  forgetForkConfirm,
+  requestForkConfirmation,
+  resolveForkConfirm,
+  applyForkConfirmReply,
+  applyForkConfirmCancel,
+  takeForkConfirmFallback,
+  requireForkConfirm,
+  FORK_CONFIRM_FALLBACK_PROMPT,
+} from "./fork-confirm.js"
+import type { ForkConfirmFormPort } from "./fork-confirm.js"
+import { buildForkView } from "./fork-view.js"
+import type { ForkView } from "./fork-view.js"
 import { createSidebarTool } from "./omo.js"
 import { createQuotaTool, liveQuotaReport, readQuotaState, redactQuotaText, resolveQuotaStateDir } from "./quota.js"
 import {
@@ -142,6 +156,13 @@ export interface NightmareConfig {
    */
   autoRun: boolean
   /**
+   * fork 前是否先让用户确认（默认 true）。开启时 `session.created` 只创建一次
+   * 布尔表单（key `fork`），用户答 `true` 后才建 run 台账；拒绝/取消不 fork。
+   * 手动路径 `nightmare_run start` / `nightmare_todo_fork` 也要求 `confirm: true`。
+   * 关闭：配置 `"forkConfirm": false` 或 `NIGHTMARE_FORK_CONFIRM=0/false/no/off`。
+   */
+  forkConfirm: boolean
+  /**
    * 子代理并发上限（同时运行数，1..5；总量不封顶，可分批继续开）。
    * 通过 orchestrator system prompt 注入生效。
    */
@@ -182,6 +203,7 @@ export const DEFAULT_CONFIG: NightmareConfig = {
   autoCommit: false,
   profileAutoCollect: false,
   autoRun: true,
+  forkConfirm: true,
   subagentConcurrency: MAX_SUBAGENT_CONCURRENCY,
   maxFixRounds: MAX_FIX_ROUNDS,
   orchestratorPersona: "",
@@ -269,7 +291,13 @@ export async function loadConfig(explicit?: Partial<NightmareConfig>): Promise<N
     const v = process.env.NIGHTMARE_AUTO_RUN.trim().toLowerCase()
     cfg.autoRun = !(v === "0" || v === "false" || v === "no" || v === "off")
   }
+  if (process.env.NIGHTMARE_FORK_CONFIRM !== undefined) {
+    cfg.forkConfirm = resolveForkConfirm(cfg.forkConfirm, process.env.NIGHTMARE_FORK_CONFIRM)
+  }
   if (explicit) deepMerge(cfg, explicit)
+  // fork confirmation is fail-closed: only an explicit boolean false turns it
+  // off; junk in the config file keeps the safe default (ask first).
+  if (typeof cfg.forkConfirm !== "boolean") cfg.forkConfirm = true
   // Concurrent subagent cap: integer 1..5; invalid/missing → default (hard cap).
   {
     const n = typeof cfg.subagentConcurrency === "number" ? cfg.subagentConcurrency : Number(cfg.subagentConcurrency)
@@ -556,11 +584,14 @@ export async function listHostSessions(host: unknown): Promise<SessionUsageLike[
     if (!item || typeof item !== "object") continue
     const rec = item as Record<string, unknown>
     if (typeof rec.id !== "string" || !rec.id) continue
+    const fork = isRecord(rec.fork) ? rec.fork : null
     out.push({
       id: rec.id,
       parentID: typeof rec.parentID === "string" ? rec.parentID : null,
       tokens: (rec.tokens as SessionUsageLike["tokens"]) ?? null,
       cost: typeof rec.cost === "number" ? rec.cost : null,
+      title: typeof rec.title === "string" ? rec.title : undefined,
+      forkSessionID: fork && typeof fork.sessionID === "string" ? fork.sessionID : null,
     })
   }
   return out
@@ -857,6 +888,12 @@ const forkBySession = new Map<string, { pipe: SessionFork; todo: TodoForkSnapsho
 // nightmare_run 各 op 返回的 run 回写；旧结论随 todo revision 失效：新 list/close
 // 删记录，终态 run 在 revision 漂移后于 todo_status 分流处丢弃）。
 const runBySession = new Map<string, RunRecord>()
+/**
+ * Sessions whose user explicitly agreed to fork (form yes / manual confirm:true).
+ * Implicit forks (`nightmare_todo_create`'s pre-create snapshot) only run for
+ * these; a subagent or an unconfirmed session gets no silent snapshot.
+ */
+const forkConfirmedSessions = new Map<string, true>()
 
 function touchCappedMap<V>(m: Map<string, V>, key: string, value: V): void {
   if (m.has(key)) m.delete(key)
@@ -905,9 +942,12 @@ export function setSessionDisabled(sessionID: string, disabled: boolean): boolea
 }
 
 // ---- auto mode: one run ledger per new root session ----------------------
-// session.created → beginAutoRun; first user prompt → takeAutoRunPrompt (inject
-// once). Child sessions (parentID) are never auto-started.
+// session.created → requestAutoRunFork (ask first when forkConfirm is on);
+// form.replied(fork:true) → beginAutoRun; first user prompt → takeAutoRunPrompt
+// (inject once). Child sessions (parentID) are never auto-started.
 const autoRunPending = new Set<string>()
+/** Pending fork-confirmation forms/fallback marks (in-memory, ≤50 each). */
+const forkConfirmTracker = createForkConfirmTracker()
 
 /** Add `sid` to the pending-intake ring (dedupe + ≤50 FIFO). Local, no timers. */
 function addAutoRunPending(sid: string): void {
@@ -935,13 +975,21 @@ export function runTodoStateOf(sessionID: string): RunTodoState | null {
   }
 }
 
-/** Create the auto run ledger for a new root session (idempotent, never throws). */
+/**
+ * Create the auto run ledger for a new root session (idempotent, never throws).
+ * `beginAutoRun` is the "already authorised" primitive: callers must have user
+ * consent first when `forkConfirm` is on (the session.created path asks via a
+ * form; the manual tools gate on `confirm: true`).
+ */
 export function beginAutoRun(cfg: NightmareConfig, sessionID: string): boolean {
   const sid = sessionID || "default"
   if (!cfg.autoRun || isSessionDisabled(sid)) return false
   if (runBySession.has(sid)) return false
   try {
     touchCappedMap(runBySession, sid, openRun(sid, forkTodoSession(cfg, sid)))
+    // A created run supersedes any earlier "ask the user in-band" mark: without
+    // this, a stale instruction would be injected after the user already agreed.
+    takeForkConfirmFallback(forkConfirmTracker, sid)
     addAutoRunPending(sid)
     return true
   } catch {
@@ -951,19 +999,28 @@ export function beginAutoRun(cfg: NightmareConfig, sessionID: string): boolean {
 
 /**
  * Consume the one-time accept prompt for a session (null = nothing to inject).
- * The caller appends the returned text to the first user prompt.
+ * A session that could not be asked through a host form gets the in-band
+ * "ask the user before forking" instruction instead.
  */
 export function takeAutoRunPrompt(sessionID: string): string | null {
   const sid = sessionID || "default"
-  if (!autoRunPending.delete(sid)) return null
-  if (isSessionDisabled(sid)) return null
-  const run = runBySession.get(sid)
-  if (!run) return null
-  try {
-    return buildAcceptPrompt(run.runID)
-  } catch {
+  if (isSessionDisabled(sid)) {
+    autoRunPending.delete(sid)
+    takeForkConfirmFallback(forkConfirmTracker, sid)
     return null
   }
+  if (autoRunPending.delete(sid)) {
+    const run = runBySession.get(sid)
+    if (run?.stage === "forked") {
+      try {
+        return buildAcceptPrompt(run.runID)
+      } catch {
+        return null
+      }
+    }
+  }
+  if (takeForkConfirmFallback(forkConfirmTracker, sid)) return FORK_CONFIRM_FALLBACK_PROMPT
+  return null
 }
 
 /**
@@ -983,11 +1040,17 @@ export function rearmAutoRunPrompt(sessionID: string): void {
   addAutoRunPending(sid)
 }
 
-/** Drop the session's run ledger + pending injection (tools/switch use). */
-export function clearAutoRun(sessionID: string): void {
+/**
+ * Drop the session's run ledger, pending injection, and any pending confirm
+ * form/fallback mark. Returns the dropped form IDs so the caller can cancel the
+ * host-side form (best-effort; the wiring in buildNightmare does that).
+ */
+export function clearAutoRun(sessionID: string): string[] {
   const sid = sessionID || "default"
   autoRunPending.delete(sid)
   runBySession.delete(sid)
+  forkConfirmedSessions.delete(sid)
+  return forgetForkConfirm(forkConfirmTracker, sid).formIDs
 }
 
 export interface ClearedAssessResult {
@@ -1037,9 +1100,10 @@ export function autoAssessIfCleared(
 }
 
 /** 工作前 fork：usage + todo + 配置快照进内存（覆盖同 session 旧 fork）。 */
-export function forkTodoSession(cfg: NightmareConfig, sessionID: string): SessionFork {
+export function forkTodoSession(cfg: NightmareConfig, sessionID: string, snapshot?: TodoForkSnapshot | null): SessionFork {
   const sid = sessionID || "default"
-  const todos = defaultTodoStore.list(sid).map((i) => ({ id: i.id, title: i.title, done: i.status === "done" }))
+  const todo = snapshot === undefined ? defaultTodoStore.snapshot(sid) : snapshot
+  const todos = (todo?.items ?? []).map((i) => ({ id: i.id, title: i.title, done: i.status === "done" }))
   // Snapshot the authoritative usage (host cumulative when known), never the
   // estimate-only counter pair, so the fork record agrees with the budget row.
   const auth = getAuthoritativeUsage(sid)
@@ -1049,7 +1113,7 @@ export function forkTodoSession(cfg: NightmareConfig, sessionID: string): Sessio
     todos,
     JSON.stringify(cfg),
   )
-  touchCappedMap(forkBySession, sid, { pipe, todo: defaultTodoStore.snapshot(sid) })
+  touchCappedMap(forkBySession, sid, { pipe, todo })
   return pipe
 }
 
@@ -1058,6 +1122,11 @@ export function rollbackTodoSession(sessionID: string): { restored: boolean; pla
   const sid = sessionID || "default"
   const rec = forkBySession.get(sid)
   if (!rec) return { restored: false, plan: null, note: `nightmare todo rollback: no fork for session "${sid}" — nothing to restore.` }
+  if (rec.todo || defaultTodoStore.getList(sid)) {
+    runBySession.delete(sid)
+    autoRunPending.delete(sid)
+    fixRoundsBySession.delete(sid)
+  }
   if (rec.todo) {
     defaultTodoStore.restore(rec.todo)
     return {
@@ -1187,7 +1256,8 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     if (!force && Date.now() - last < 15_000) return
     subtreeSyncedAt.set(sid, Date.now())
     const sessions = await listHostSessions(host)
-    if (sessions.length === 0) return
+    // A limited host page may omit this root. That is not evidence of zero spend.
+    if (!sessions.some((s) => s.id === sid)) return
     const totals = subtreeUsage(sid, sessions, { includeRoot: false })
     setSubtreeUsage(sid, totals.tokens, totals.usd)
   }
@@ -1285,6 +1355,74 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   // soft-exceeded → "warn", else "ok" (only "ok" counts as budget-sufficient).
   const dualProbe = (sid: string) => dualProbeVerdict(effectiveCfg(sid), sid)
   const sidOf = (ctx: { sessionID?: string }) => strArg(ctx.sessionID, "default")
+
+  // ---- fork confirmation (session.created asks first when forkConfirm is on) --
+  // The host form API is optional. When it is missing or create() fails we do
+  // NOT fork silently: the session is marked "prompted" and the context hook
+  // hands the model an in-band instruction to ask the user first.
+  const formDomain = (host as { session?: { form?: Record<string, unknown> } } | null)?.session?.form
+  const formCreate = formDomain && typeof formDomain.create === "function"
+    ? (formDomain.create as (input: unknown) => Promise<{ id?: unknown }>)
+    : null
+  const forkFormApi: ForkConfirmFormPort | null =
+    formCreate && formDomain ? { create: (input) => formCreate.call(formDomain, input) } : null
+  const formCancel = formDomain && typeof formDomain.cancel === "function"
+    ? (formDomain.cancel as (input: unknown) => Promise<unknown>)
+    : null
+  const cancelForkForms = (sid: string, formIDs: string[]): void => {
+    if (!formCancel || !formDomain) return
+    for (const formID of formIDs) {
+      void Promise.resolve()
+        .then(() => formCancel.call(formDomain, { sessionID: sid, formID }))
+        .catch(() => { /* already answered/cancelled — nothing to do */ })
+    }
+  }
+  /**
+   * session.created entry point: fork immediately only when confirmation is off,
+   * otherwise create the boolean form and wait for form.replied(fork:true).
+   */
+  const requestAutoRunFork = async (sessionID: string): Promise<string> => {
+    const sid = sessionID || "default"
+    // Subagents never fork: only the user's own (root) session may be asked.
+    if (subagentSessions.has(sid)) return "skipped"
+    const eff = effectiveCfg(sid)
+    return requestForkConfirmation({
+      sessionID: sid,
+      forkConfirm: eff.forkConfirm !== false,
+      autoRun: eff.autoRun !== false,
+      disabled: isSessionDisabled(sid),
+      hasRun: runBySession.has(sid),
+      tracker: forkConfirmTracker,
+      form: forkFormApi,
+      begin: () => beginAutoRun(cfg, sid),
+    })
+  }
+  /** session reset: run ledger + pending injection + pending confirm form. */
+  const resetAutoRunSession = (sid: string): void => {
+    cancelForkForms(sid, clearAutoRun(sid))
+  }
+  /** Confirm state only (session re-enable): never touches an existing run. */
+  const dropForkConfirmSession = (sid: string): void => {
+    cancelForkForms(sid, forgetForkConfirm(forkConfirmTracker, sid).formIDs)
+  }
+  const recordForkConsent = (sid: string): void => {
+    touchCappedMap(forkConfirmedSessions, sid, true)
+    dropForkConfirmSession(sid)
+  }
+  /** form.replied: fork only on an explicit yes from the form's own session. */
+  const resolveForkFormReply = (formID: string, sessionID: string, answer: unknown): string => {
+    const res = applyForkConfirmReply(forkConfirmTracker, formID, sessionID, answer)
+    if (res.status === "fork" && res.sessionID) {
+      // A delegated child session is never allowed to fork, even if a stale
+      // form somehow answered yes.
+      if (subagentSessions.has(res.sessionID) || !beginAutoRun(effectiveCfg(res.sessionID), res.sessionID)) return "skipped"
+      recordForkConsent(res.sessionID)
+    }
+    return res.status
+  }
+  /** form.cancelled: drop the mapping, never fork. */
+  const resolveForkFormCancel = (formID: string, sessionID: string): string =>
+    applyForkConfirmCancel(forkConfirmTracker, formID, sessionID).status
 
   // ---- context threshold guidance (model-visible channel) ----------------
   // `tool.execute.before` is the only place the host reports a context ratio;
@@ -1598,6 +1736,30 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       parentOfSubagent.delete(oldest)
     }
   }
+  /**
+   * Is this a delegated (child) session? The event map is authoritative for
+   * sessions created since load; a miss falls back to the host record once and
+   * caches the answer. Used to refuse forks in subagent sessions.
+   */
+  const isChildSession = async (sid: string): Promise<boolean> => {
+    if (!sid) return false
+    if (subagentSessions.has(sid)) return true
+    try {
+      const session = (host as { session?: { get?: (input: unknown) => Promise<unknown> } } | null)?.session
+      if (!session || typeof session.get !== "function") return false
+      const info = await session.get({ sessionID: sid })
+      const rec = isRecord(info) ? info : null
+      const parentID = rec && typeof rec.parentID === "string" ? rec.parentID : ""
+      if (parentID) {
+        markSubagentSession(sid, true, parentID)
+        return true
+      }
+      markSubagentSession(sid, false)
+      return false
+    } catch {
+      return false
+    }
+  }
   const generateMirrorWithModel = async (
     session: Record<string, unknown>,
     sid: string,
@@ -1698,6 +1860,21 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       models: models?.rows,
       modelsSource: models && models.ok ? "host" : "none",
       modelsAt: models?.at ?? null,
+    })
+  }
+
+  /** Read-only fork snapshot + host session tree for one session. */
+  const forkViewFor = async (sid: string): Promise<ForkView> => {
+    const run = runBySession.get(sid) ?? null
+    const rec = forkBySession.get(sid) ?? null
+    const fork = rec?.pipe ?? run?.fork ?? null
+    const sessions = await listHostSessions(host)
+    return buildForkView({
+      sessionID: sid,
+      isSubagent: subagentSessions.has(sid) || sessions.some((s) => s.id === sid && !!s.parentID),
+      run: run ? { runID: run.runID, stage: run.stage } : null,
+      fork,
+      sessions,
     })
   }
 
@@ -1884,6 +2061,17 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         status: statusSnapshotFor(sid, models),
       }
     },
+    "fork.view": async (input: unknown): Promise<unknown> => {
+      const sid = isRecord(input) && typeof input.sessionID === "string" && input.sessionID
+        ? input.sessionID
+        : ""
+      if (!sid) return { ok: false, error: "fork.view needs { sessionID: string }" }
+      try {
+        return { ok: true, view: await forkViewFor(sid) }
+      } catch (err) {
+        return { ok: false, error: `fork.view failed: ${String((err as Error)?.message ?? err).slice(0, 160)}` }
+      }
+    },
     "session.set": async (input: unknown): Promise<unknown> => {
       const rec = isRecord(input) ? input : {}
       const sid = typeof rec.sessionID === "string" && rec.sessionID ? rec.sessionID : "default"
@@ -1892,8 +2080,8 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       }
       const disabled = setSessionDisabled(sid, rec.disabled)
       // Restore the user's original behaviour for this session: the auto-run
-      // ledger/injection is dropped, so nothing of the plugin remains active.
-      if (disabled) clearAutoRun(sid)
+      // ledger/injection and any pending fork-confirm form are dropped.
+      if (disabled) resetAutoRunSession(sid)
       // Task says server-first: the reply carries the confirmed snapshot so the
       // TUI only flips the switch when the server actually applied it.
       try {
@@ -2097,6 +2285,14 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       (sid) => getCompactCount(sid),
       (sid) => effectiveCfg(sid),
     ),
+    // Read-only: fork snapshot + where this session sits in the host tree.
+    // The TUI sidebar renders the same view via the `fork.view` RPC.
+    nightmare_fork_view: {
+      description:
+        "Read-only: show this session's fork snapshot (runID/stage/time/todo/usage) and its parent/subagent/native-fork structure. Subagent sessions report why they cannot fork.",
+      args: { type: "object", properties: {} },
+      execute: async (_a, ctx) => forkViewFor(sidOf(ctx as { sessionID?: string })),
+    },
     // ---- repoOps lane: branch / scoped file R/W / restricted CI (6 tools) ----
     nightmare_branch_list: {
       description: "Read-only: list local+remote branch names (allowlisted, capped at 200).",
@@ -2214,11 +2410,18 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     nightmare_quota: quotaTool,
     // ---- run 台账 lane: /run_nightmare 数据台账（start/accept/compare/resume/report 纯数据层，不调模型不起 agent）----
     nightmare_run: createRunNightmareTool({
-      fork: (sid) => forkTodoSession(cfg, sid), // 复用既有 todo/usage/配置快照
+      fork: (sid) => forkTodoSession(effectiveCfg(sid), sid),
       probe: (sid) => dualProbeVerdict(effectiveCfg(sid), sid), // 复用既有 dualProbe（hard→stop 才阻断）
       todos: (sid) => runTodoStateOf(sid), // accept/compare 的真实列表校验（缺失即 fail-closed）
       revision: (sid) => defaultTodoStore.revision(sid), // 仅 lineage 守卫
-      getRun: (sid) => runBySession.get(sid) ?? null, // run 省略时回退会话台账（compare/report/resume）
+      getRun: (sid) => runBySession.get(sid) ?? null,
+      saveRun: (run) => {
+        touchCappedMap(runBySession, run.sessionID, run)
+        if (run.stage === "forked") recordForkConsent(run.sessionID)
+      },
+      maxFixRounds: (sid) => effectiveCfg(sid).maxFixRounds,
+      forkConfirm: (sid) => effectiveCfg(sid).forkConfirm !== false, // start 需 confirm:true（默认开启）
+      isSubagent: (sid) => isChildSession(sid), // 子代理会话永不 fork
     }),
     // ---- per-session switch: turn the plugin off for one conversation ----
     nightmare_session_control: {
@@ -2234,16 +2437,23 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         const op = strArg(a.op)
         if (op === "disable") {
           const disabled = setSessionDisabled(sid, true)
-          // Restore original behaviour: drop the auto ledger + pending injection.
-          clearAutoRun(sid)
+          // Restore original behaviour: drop the auto ledger, pending injection
+          // and any pending fork-confirm form/fallback mark.
+          resetAutoRunSession(sid)
           return { sessionID: sid, disabled, restored: true }
         }
-        if (op === "enable") return { sessionID: sid, disabled: setSessionDisabled(sid, false) }
+        if (op === "enable") {
+          const disabled = setSessionDisabled(sid, false)
+          // A form asked while disabled is stale: drop it, do not fork later.
+          dropForkConfirmSession(sid)
+          return { sessionID: sid, disabled }
+        }
         if (op === "status") {
           return {
             sessionID: sid,
             disabled: isSessionDisabled(sid),
             autoRun: cfg.autoRun,
+            forkConfirm: effectiveCfg(sid).forkConfirm !== false,
             run: runBySession.get(sid) ?? null,
           }
         }
@@ -2252,22 +2462,36 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     },
     // ---- todo lane: fail-closed list; setStatus clearing triggers auto-assess ----
     nightmare_todo_create: {
-      description: "Create the session goal list (single active list). Forks usage/todo/config into memory first.",
+      description:
+        "Create the session goal list (single active list). The pre-create fork snapshot only runs after the user agreed to fork (form yes / confirm:true); subagent sessions never snapshot.",
       args: {
         type: "object",
-        properties: { objective: { type: "string" }, items: { type: "array", items: { type: "string" } } },
+        properties: {
+          objective: { type: "string" },
+          items: { type: "array", items: { type: "string" } },
+          confirm: { type: "boolean" },
+        },
         required: ["objective"],
       },
       execute: async (a, ctx) => {
         const sid = sidOf(ctx as { sessionID?: string })
+        const child = await isChildSession(sid)
+        const eff = effectiveCfg(sid)
+        const explicit = (a as { confirm?: unknown }).confirm === true
+        // Every fork is user-decided: the implicit pre-create snapshot is only
+        // taken for a confirmed session (or when confirmation is turned off).
+        const confirmed = eff.forkConfirm === false || forkConfirmedSessions.has(sid) || explicit
         // Fork timing: snapshot the PRE-create (possibly empty) state first,
         // so rollback restores what existed before this list — not the new list.
-        const preTodo = defaultTodoStore.snapshot(sid)
+        const preTodo = !child && confirmed ? defaultTodoStore.snapshot(sid) : null
         const objective = strArg(a.objective)
         const items = Array.isArray(a.items) ? (a.items as unknown[]).filter((t) => typeof t === "string") as string[] : []
         const list = defaultTodoStore.createList(sid, objective, items)
-        const fork = forkTodoSession(cfg, sid)
-        touchCappedMap(forkBySession, sid, { pipe: fork, todo: preTodo })
+        let fork: SessionFork | null = null
+        if (!child && confirmed) {
+          fork = forkTodoSession(eff, sid, preTodo)
+          if (explicit) recordForkConsent(sid)
+        }
         // New list ⇒ prior fix-round accounting is stale.
         fixRoundsBySession.delete(sid)
         // New list ⇒ new revision lineage: settled run conclusions are stale and dropped.
@@ -2275,7 +2499,15 @@ async function buildNightmare(host: unknown, instanceDir: string) {
         // (start → todo_create → accept must survive this call).
         const priorRun = runBySession.get(sid)
         if (priorRun && priorRun.stage !== "forked") runBySession.delete(sid)
-        return { list, forked: true, forkNote: fork.note }
+        return {
+          list,
+          forked: fork !== null,
+          forkNote: fork
+            ? fork.note
+            : child
+              ? "fork skipped: subagent sessions never fork."
+              : "fork skipped: user confirmation required (pass confirm:true after the user agrees, or answer the fork form).",
+        }
       },
     },
     nightmare_todo_list: {
@@ -2289,7 +2521,13 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     nightmare_todo_add: {
       description: "Append one todo item to the session list.",
       args: { type: "object", properties: { title: { type: "string" } }, required: ["title"] },
-      execute: async (a, ctx) => defaultTodoStore.addItem(sidOf(ctx as { sessionID?: string }), strArg(a.title)),
+      execute: async (a, ctx) => {
+        const sid = sidOf(ctx as { sessionID?: string })
+        const item = defaultTodoStore.addItem(sid, strArg(a.title))
+        const stage = runBySession.get(sid)?.stage
+        if (stage === "done" || stage === "stopped") runBySession.delete(sid)
+        return item
+      },
     },
     nightmare_todo_status: {
       description: "Transition an item (pending→doing→done|skipped; done needs evidence, skipped needs reason). Clearing the list runs auto-assess (conclusion recorded only).",
@@ -2362,9 +2600,22 @@ async function buildNightmare(host: unknown, instanceDir: string) {
       },
     },
     nightmare_todo_fork: {
-      description: "Fork now: snapshot usage/todo/config into memory (overwrites previous fork).",
-      args: { type: "object", properties: {} },
-      execute: async (_a, ctx) => forkTodoSession(cfg, sidOf(ctx as { sessionID?: string })),
+      description: "Fork now: snapshot usage/todo/config into memory (overwrites previous fork). Needs a user-confirmed fork when forkConfirm is on (pass confirm:true only after the user agreed).",
+      args: { type: "object", properties: { confirm: { type: "boolean" } } },
+      execute: async (a, ctx) => {
+        const sid = sidOf(ctx as { sessionID?: string })
+        if (await isChildSession(sid)) {
+          throw new Error("nightmare_todo_fork: subagent sessions never fork (only the user's own session can fork).")
+        }
+        requireForkConfirm(
+          effectiveCfg(sid).forkConfirm !== false,
+          (a as { confirm?: unknown }).confirm,
+          "nightmare_todo_fork",
+        )
+        const fork = forkTodoSession(effectiveCfg(sid), sid)
+        recordForkConsent(sid)
+        return fork
+      },
     },
     nightmare_todo_rollback: {
       description: "Roll back: restore todo from the fork (usage counters only move forward; delta is discarded by declaration).",
@@ -2442,19 +2693,6 @@ async function buildNightmare(host: unknown, instanceDir: string) {
   }
   // ---- 时钟 lane（接线见 docs/CLOCK.md §3；门控复用既有 disabledTools/budget，不另起；写操作走全局 before 门）----
   Object.assign(tools, createClockTools())
-  // run 台账持久化：nightmare_run 为无状态 args 进出，返回的 run 回写 runBySession
-  // （≤50 LRU），供 nightmare_todo_status 清空分流读取。
-  {
-    const innerRunExecute = tools.nightmare_run.execute.bind(tools.nightmare_run)
-    tools.nightmare_run.execute = async (a, ctx) => {
-      const out = (await innerRunExecute(a, ctx)) as { run?: RunRecord }
-      const sid = sidOf(ctx as { sessionID?: string })
-      if (out && out.run && typeof out.run.runID === "string") {
-        touchCappedMap(runBySession, sid, out.run)
-      }
-      return out
-    }
-  }
 
   if (cfg.autoCommit) {
     tools.nightmare_commit = {
@@ -2628,6 +2866,9 @@ async function buildNightmare(host: unknown, instanceDir: string) {
     contextGuidance,
     orchestratorAgent: () => (process.env.NIGHTMARE_ORCHESTRATOR_AGENT || "orchestrator").trim().toLowerCase(),
     beginAutoRun: (sid: string) => beginAutoRun(cfg, sid),
+    requestAutoRunFork,
+    resolveForkFormReply,
+    resolveForkFormCancel,
     takeAutoRunPrompt,
     rearmAutoRunPrompt,
   }
@@ -2922,6 +3163,24 @@ export default Plugin.define({
           if (t === "session.usage.updated" && data && typeof data.sessionID === "string") {
             // Cumulative host snapshot: record replaces, never adds.
             recordHostUsage(data.sessionID, typeof data.cost === "number" ? data.cost : 0, data.tokens)
+          } else if (
+            t === "form.replied" &&
+            data &&
+            typeof data.id === "string" &&
+            typeof data.sessionID === "string"
+          ) {
+            // forkConfirm: only an explicit `answer.fork === true` from the
+            // session the form belongs to creates the run ledger.
+            built.resolveForkFormReply(
+              data.id,
+              data.sessionID,
+              data.answer,
+            )
+          } else if (t === "form.cancelled" && data && typeof data.id === "string") {
+            built.resolveForkFormCancel(
+              data.id,
+              typeof data.sessionID === "string" ? data.sessionID : "",
+            )
           } else if (t === "session.created" && data && typeof data.sessionID === "string") {
             // Auto mode: one run ledger per NEW ROOT session. Child sessions
             // (subagents) carry parentID and are skipped.
@@ -2932,7 +3191,11 @@ export default Plugin.define({
               typeof data.parentID === "string" ? data.parentID : undefined,
             )
             if (!isChild) {
-              built.beginAutoRun(data.sessionID)
+              // forkConfirm (default on): ask first; the reply handler above
+              // does the actual fork. Never blocks the event drain.
+              void built.requestAutoRunFork(data.sessionID).catch(() => {
+                /* create failures are recorded as "prompted" inside */
+              })
             }
           } else if (t === "session.execution.succeeded" && data && typeof data.sessionID === "string") {
             const sid = data.sessionID
