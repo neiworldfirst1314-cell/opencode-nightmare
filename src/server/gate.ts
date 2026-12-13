@@ -1,4 +1,6 @@
-import { assertNotKilled, checkHard, checkSoft } from "../budget.js"
+import { assertNotKilled, checkHard, checkSoft, clearKilled, isKilled } from "../budget.js"
+import { loadSessionState } from "../session-state.js"
+import { getUsageBaseline, getSubtreeBaseline, setUsageBaseline } from "../usage.js"
 import { recordExcerpt } from "../preferences.js"
 import { extractUsageFromEvent, incCompact, recordUsage } from "../usage.js"
 import { strArg } from "./contracts.js"
@@ -75,7 +77,22 @@ export function createGate(host: unknown, effectiveCfg: EffectiveConfig, usage: 
         }
         // Per-session switch: everything except the denylist above is off.
         if (isSessionDisabled(sessionID)) return
-        assertNotKilled(sessionID)
+        // Only the user-facing RPC can reset a budget. A model may inspect
+        // the lock, but may not turn off its own gate to evade the limit.
+        if (toolName === "nightmare_session_control" && p.op === "status") return
+        if (isKilled(sessionID)) {
+          const saved = loadSessionState().sessions[sessionID]
+          if (saved?.disabled) return
+          const next = saved?.usageBaseline
+          const own = getUsageBaseline(sessionID)
+          const child = getSubtreeBaseline(sessionID)
+          if (next && (next.tokens !== own?.tokens || next.usd !== own.usd ||
+              (next.subtreeTokens ?? 0) !== child.tokens || (next.subtreeUsd ?? 0) !== child.usd)) {
+            setUsageBaseline(sessionID, next.tokens, next.usd, next.subtreeTokens, next.subtreeUsd)
+            clearKilled(sessionID)
+          }
+          assertNotKilled(sessionID)
+        }
         await Promise.allSettled([syncHostUsage(sessionID), syncSubtreeUsage(sessionID)])
         if (isSessionDisabled(sessionID)) return
         const eff = effectiveCfg(sessionID)

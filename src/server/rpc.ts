@@ -252,7 +252,10 @@ export function createHandlers(
       // snapshot (and the delegated subtree) first. Resetting an unknown/stale
       // counter produced baseline 0, which made the next snapshot look like the
       // reset never happened ("TUI says reset, gate still counts").
-      await Promise.allSettled([syncHostUsage(sid, true), syncSubtreeUsage(sid, true)])
+      const [self, children] = await Promise.allSettled([syncHostUsage(sid, true), syncSubtreeUsage(sid, true)])
+      if ((usage.hostUsageCapable && (self.status === "rejected" || !self.value)) || children.status === "rejected") {
+        return { ok: false, error: "Could not refresh current usage. Budget unchanged." }
+      }
       // Clear both halves of the lock: the consumption baseline (host totals
       // are cumulative, so a counter reset alone would be re-added on the next
       // snapshot) and the sticky hard-kill marker. Configured limits untouched.
@@ -267,7 +270,6 @@ export function createHandlers(
         },
       })
       const used = getAuthoritativeUsage(sid)
-      const models = await collectModels(sid, false)
       return {
         ok: true,
         sessionID: sid,
@@ -275,7 +277,7 @@ export function createHandlers(
         before: reset.before,
         used,
         persisted,
-        status: statusSnapshotFor(sid, models),
+        status: statusSnapshotFor(sid),
       }
     },
     "tools.list": async (): Promise<unknown> => {

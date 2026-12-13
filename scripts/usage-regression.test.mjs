@@ -959,6 +959,125 @@ async function main() {
     assert.equal(again.status.usage.tokens, 0, "the reset must not snap back on the next sync")
   })
 
+  // ------------------------------------------------- first attach accounting
+
+  const attachHost = (sessionID, childID, created, state) => {
+    const row = (id, parentID, tokens, cost) => ({
+      id, parentID, tokens: BUCKETS(tokens, 0, 0, 0, 0), cost,
+    })
+    return {
+      session: {
+        get: async ({ sessionID: sid } = {}) => {
+          if (sid !== sessionID) throw new Error(`session not found: ${sid}`)
+          const info = { cost: state.parentUsd, tokens: BUCKETS(state.parent, 0, 0, 0, 0) }
+          const createdAt = state.created !== undefined ? state.created : created
+          if (createdAt !== undefined) info.time = { created: createdAt }
+          return info
+        },
+        list: async () => ({
+          data: [
+            row(sessionID, null, state.parent, state.parentUsd),
+            ...(childID ? [row(childID, sessionID, state.child, state.childUsd)] : []),
+          ],
+        }),
+        generate: async () => ({ text: "{}" }),
+        context: async () => [],
+      },
+      tool: { hook: async () => {}, transform: async () => {}, reload: async () => {} },
+      event: { subscribe: async function* () {} },
+      rpc: { register: async () => ({ dispose: async () => {} }) },
+    }
+  }
+
+  await test("first attach: pre-plugin host+child history is baselined once, deltas still count", async () => {
+    const sid = "ses_hist_attach"
+    const state = { parent: 100, parentUsd: 0.1, child: 50, childUsd: 0.05 }
+    const host8 = attachHost(sid, "ses_hist_attach_child", Date.now() - 60_000, state)
+    const b8 = await index.buildNightmare(host8, path.join(os.tmpdir(), "opencode", "nightmare-first-attach"))
+
+    await b8.syncHostUsage(sid, true)
+    await b8.syncSubtreeUsage(sid, true)
+    const first = await b8.rpcHandlers["status.get"]({ sessionID: sid })
+    assert.equal(first.status.usage.tokens, 0, "pre-plugin host history is not charged")
+    assert.equal(first.status.cumulative.total, 100, "the host snapshot itself stays visible")
+    assert.equal(usage.getSubtreeUsage(sid).tokens, 50, "historical child usage is measured, not lost")
+    assert.equal(first.status.subtree.tokens, 0, "historical child usage is baselined too")
+
+    const persisted = JSON.parse(fs.readFileSync(sessionStatePath, "utf8"))
+    const seeded = persisted.sessions[sid].usageBaseline
+    assert.equal(seeded.tokens, 100, "own host history is persisted as the baseline")
+    assert.equal(seeded.subtreeTokens, 50, "historical child usage is baselined too")
+
+    // Real post-attach spend still counts: parent +60, child +20.
+    state.parent = 160
+    state.parentUsd = 0.16
+    state.child = 70
+    state.childUsd = 0.07
+    await b8.syncHostUsage(sid, true)
+    await b8.syncSubtreeUsage(sid, true)
+    const delta = await b8.rpcHandlers["status.get"]({ sessionID: sid })
+    assert.equal(delta.status.usage.tokens, 80, "only post-attach parent + child deltas count")
+    assert.equal(delta.status.subtree.tokens, 20, "post-attach child delta is charged")
+
+    // Reload: persisted baseline is restored, never re-seeded to the larger total.
+    state.parent = 200
+    state.parentUsd = 0.2
+    state.child = 90
+    state.childUsd = 0.09
+    const b8b = await index.buildNightmare(host8, path.join(os.tmpdir(), "opencode", "nightmare-first-attach-2"))
+    await b8b.syncHostUsage(sid, true)
+    await b8b.syncSubtreeUsage(sid, true)
+    const reloaded = await b8b.rpcHandlers["status.get"]({ sessionID: sid })
+    assert.equal(reloaded.status.usage.tokens, 140, "reload keeps the original baseline")
+    const persistedAfter = JSON.parse(fs.readFileSync(sessionStatePath, "utf8"))
+    assert.equal(persistedAfter.sessions[sid].usageBaseline.tokens, 100, "reload never resets the tracked baseline")
+    assert.equal(persistedAfter.sessions[sid].usageBaseline.subtreeTokens, 50)
+  })
+
+  await test("setUsageBaseline restores explicit zero child totals over a stale nonzero one", () => {
+    const sid = "ses_child_baseline_zero"
+    usage.setUsageBaseline(sid, 10, 0.1, 5, 0.05)
+    assert.equal(usage.getSubtreeBaseline(sid).tokens, 5)
+    usage.setUsageBaseline(sid, 10, 0.1, 0, 0)
+    assert.deepEqual(usage.getSubtreeBaseline(sid), { tokens: 0, usd: 0 })
+  })
+
+  await test("first attach: new sessions keep usage; legacy hosts without time keep counting", async () => {
+    const newState = {
+      parent: 40, parentUsd: 0.04, child: 0, childUsd: 0,
+      created: Date.now() + 60_000,
+    }
+    const hostNew = attachHost("ses_new_attach", null, undefined, newState)
+    const bn = await index.buildNightmare(hostNew, path.join(os.tmpdir(), "opencode", "nightmare-new-attach"))
+    await bn.syncHostUsage("ses_new_attach", true)
+    const fresh = await bn.rpcHandlers["status.get"]({ sessionID: "ses_new_attach" })
+    assert.equal(fresh.status.usage.tokens, 40, "a session created after plugin start keeps its usage")
+    const persistedNew = JSON.parse(fs.readFileSync(sessionStatePath, "utf8"))
+    assert.equal(persistedNew.sessions["ses_new_attach"].usageBaseline.tokens, 0, "new sessions persist a zero baseline")
+    assert.equal(persistedNew.sessions["ses_new_attach"].usageBaseline.subtreeTokens, 0)
+
+    // On reload the session now predates the new plugin start; the zero
+    // baseline must still make all of its accumulated spend count.
+    newState.created = Date.now() - 1
+    newState.parent = 90
+    newState.parentUsd = 0.09
+    const bn2 = await index.buildNightmare(hostNew, path.join(os.tmpdir(), "opencode", "nightmare-new-attach-2"))
+    await bn2.syncHostUsage("ses_new_attach", true)
+    await bn2.syncSubtreeUsage("ses_new_attach", true)
+    const reloadedNew = await bn2.rpcHandlers["status.get"]({ sessionID: "ses_new_attach" })
+    assert.equal(reloadedNew.status.usage.tokens, 90, "zero baseline keeps reload from forgiving new-session spend")
+
+    const legacyState = { parent: 70, parentUsd: 0.07, child: 25, childUsd: 0.025 }
+    const hostLegacy = attachHost("ses_legacy_attach", "ses_legacy_attach_child", undefined, legacyState)
+    const bl = await index.buildNightmare(hostLegacy, path.join(os.tmpdir(), "opencode", "nightmare-legacy-attach"))
+    await bl.syncHostUsage("ses_legacy_attach", true)
+    await bl.syncSubtreeUsage("ses_legacy_attach", true)
+    const legacy = await bl.rpcHandlers["status.get"]({ sessionID: "ses_legacy_attach" })
+    assert.equal(legacy.status.usage.tokens, 95, "legacy host without time.created still counts host + children")
+    const persistedLegacy = JSON.parse(fs.readFileSync(sessionStatePath, "utf8"))
+    assert.equal(persistedLegacy.sessions["ses_legacy_attach"]?.usageBaseline, undefined)
+  })
+
   await test("assesser rework ceiling follows settings RPC (global + per-session)", async () => {
     const b = await index.buildNightmare(makeHost(true), INSTANCE)
     const major = [{ id: "f1", severity: "major", detail: "boom" }]

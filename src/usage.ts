@@ -400,12 +400,13 @@ export function setUsageBaseline(
   const id = normalizeSessionID(sessionID)
   const baseline = { tokens: cleanAmount(Number(tokens)), usd: cleanAmount(Number(usd)) }
   insertCapped(baselineBySession, id, baseline)
-  if (subtreeTokens > 0 || subtreeUsd > 0) {
-    insertCapped(subtreeBaselineBySession, id, {
-      tokens: cleanAmount(Number(subtreeTokens)),
-      usd: cleanAmount(Number(subtreeUsd)),
-    })
-  }
+  // Always restore the child half too, including explicit zeros: a stale
+  // nonzero subtree baseline must not survive a reload/reset with zero child
+  // spend (otherwise child usage would silently stop counting).
+  insertCapped(subtreeBaselineBySession, id, {
+    tokens: cleanAmount(Number(subtreeTokens)),
+    usd: cleanAmount(Number(subtreeUsd)),
+  })
   return { ...baseline }
 }
 

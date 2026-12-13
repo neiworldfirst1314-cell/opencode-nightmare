@@ -74,8 +74,13 @@ export async function refreshBudgetUsage(runtime: Runtime): Promise<void> {
       toast(runtime, `not reset — ${err}`, "error")
       return
     }
-    toast(runtime, "预算消耗已清空（soft/hard 设定值不变）", "success")
-    void runtime.status(sid, true)
+    if (raw.persisted === false) {
+      toast(runtime, "当前实例已重置预算，但保存失败。其他实例或重载后可能仍被锁定。", "warning")
+    } else {
+      toast(runtime, "预算消耗已清空（soft/hard 设定值不变）", "success")
+    }
+    // Drain any pre-reset read before forcing a fresh budget snapshot.
+    void runtime.status(sid, false).then(() => runtime.status(sid, true))
     void runtime.settings(true, sid)
   } catch (err) {
     toast(runtime, `not reset — ${clip(errorText(err), 100)}`, "error")

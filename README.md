@@ -132,7 +132,8 @@ cp opencode-nightmare/config.example.json ./nightmare.config.json
     `unavailable`，设置不可编辑。
   - `/nightmare_stop`（别名 `/nightmare-stop`）：停止当前会话的 nightmare（RPC `session.set {disabled:true}`），
     预算/上下文门、Mirror、自动注入与其他 `nightmare_*` 工具全部停用，破坏性 denylist 仍强制；`/nightmare-on` 恢复。
-  - `/budget-refresh`：清空**当前会话的预算消耗值**和 hard kill 标记，soft/hard 设定值不变；用 baseline 抵消 host 累计 token，所以刷新后不会立刻再次触发 hard。hard 被锁时也可用（RPC `budget.reset` 不经过预算门）。
+  - `/budget-refresh` 在超限时也能用。它将当前会话和子代理的累计用量设为新起点，解除预算锁，保留原有上限。后续新增用量仍会触发上限。若无法读取最新用量，请检查提示并重试。
+  - 如果模型还在反复调用工具，先按 `Esc`，看到 `esc again to interrupt` 后再按一次，再执行 `/budget-refresh`。OpenCode 2.5.1 默认用 `Ctrl+C` 清空输入或退出。
   - `/nightmare-status`：当前会话的只读文本快照（侧栏隐藏时尤其有用）。
   - `/nightmare-subagents`：也可点侧栏 `subagents` 或在 `Ctrl+P` 选 `Nightmare: open subagents`。直接按父会话 ID 查询，不过滤已完成、失败或中断的子会话。点击或回车进入，子会话中可选 `Back to parent` 返回。每次打开重新读取，时间为宿主记录的最后更新时间，并非连续执行时长。
   - `/nightmare_quota`：读取 `@slkiser/opencode-quota` 的本地缓存，展示 provider 余额/配额；

@@ -147,7 +147,7 @@ export function assertNotKilled(sessionID: string): void {
   const id = normalizeSessionID(sessionID)
   if (touchKilled(id)) {
     throw new Error(
-      `nightmare: session "${id}" already terminated by hard budget — all further tool execution refused (including commit). ` +
+      `nightmare: session "${id}" already terminated by hard budget. Stop retrying tools and ask the user to reset. ` +
         `Run /budget-refresh to clear this session's consumption and the kill marker (soft/hard limits stay unchanged).`,
     )
   }
@@ -231,7 +231,7 @@ export function checkHard(hard: BudgetTrack, sessionID: string): HardState {
       known,
       text:
         `nightmare: session "${id}" already terminated by hard budget ` +
-        `(${usagePhrase(t.unit, used, source)}/${t.limit}${unknownNote(known)}) — all further tool execution refused (including commit). ` +
+        `(${usagePhrase(t.unit, used, source)}/${t.limit}${unknownNote(known)}). Stop retrying tools and ask the user to reset. ` +
         `Run /budget-refresh to clear this session's consumption and the kill marker (soft/hard limits stay unchanged).`,
     }
   }
@@ -259,7 +259,7 @@ export function checkHard(hard: BudgetTrack, sessionID: string): HardState {
     known,
     text:
       `nightmare: hard budget exceeded (${usagePhrase(t.unit, used, source)}/${t.limit}) — ` +
-      `task terminated; all further tool execution is refused (including commit). ` +
+      `task terminated. Stop retrying tools and ask the user to reset. ` +
       `Run /budget-refresh to clear this session's consumption and the kill marker (soft/hard limits stay unchanged).`,
   }
 }

@@ -71,14 +71,16 @@ export async function registerCommands(ctx: unknown, built: Nightmare) {
           execute: async (invocation: { sessionID: string }) => {
             const res = await built.rpcHandlers["budget.reset"]({
               sessionID: invocation.sessionID,
-            }) as { ok?: boolean; used?: { tokens?: number; usd?: number }; error?: string }
+            }) as { ok?: boolean; persisted?: boolean; used?: { tokens?: number; usd?: number }; error?: string }
             const tokens = typeof res?.used?.tokens === "number" ? res.used.tokens : 0
             const usd = typeof res?.used?.usd === "number" ? res.used.usd : 0
             await postCommandNote(
               invocation.sessionID,
               res?.ok === false
                 ? `预算刷新失败：${res.error ?? "unknown error"}`
-                : `预算消耗已清空（设定值不变）：tokens=${tokens}, usd=${usd}。`,
+                : res.persisted === false
+                  ? "当前实例已重置预算，但保存失败。其他实例或重载后可能仍被锁定。"
+                  : `预算消耗已清空（设定值不变）：tokens=${tokens}, usd=${usd}。`,
             )
           },
         })

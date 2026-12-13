@@ -257,11 +257,12 @@ function makeHost(workDir) {
     },
   }
 
+  const toolHooks = new Map()
   const ctx = {
     location: { directory: workDir },
     tool: {
       transform: async (cb) => cb(editor),
-      hook: async () => {},
+      hook: async (name, cb) => toolHooks.set(name, cb),
     },
     command: {
       transform: async (cb) => cb({ add: (def) => commands.push(def) }),
@@ -292,6 +293,7 @@ function makeHost(workDir) {
     tools,
     commands,
     sessionHooks,
+    toolHooks,
     prompts,
     get rpcDef() {
       return rpcDef
@@ -464,6 +466,28 @@ async function main() {
       assert.equal(on.disabled, false)
       const after = await call("nightmare_file_list", {})
       assert(JSON.parse(after.content).includes("sentinel.txt"))
+    })
+
+    await test("locked host gate accepts status and user reset, then enforces the next budget", async () => {
+      const sessionID = "budget-contract"
+      const before = (tool = "nightmare_file_list", input = {}) =>
+        host.toolHooks.get("execute.before")({ sessionID, tool, input })
+      mod.recordUsage(sessionID, 250000, 0)
+      await assert.rejects(before(), /hard budget exceeded/)
+      await before("nightmare_session_control", { op: "status" })
+      await assert.rejects(before("nightmare_session_control", { op: "disable" }), /already terminated/)
+      await host.commands.find(c => c.name === "budget-refresh").execute({ sessionID })
+      await before()
+      mod.recordUsage(sessionID, 210000, 0)
+      await assert.rejects(before(), /hard budget exceeded/)
+      await assert.rejects(before(), /already terminated/)
+      // A second worker writes the refreshed baseline without sharing JS maps.
+      const file = process.env.NIGHTMARE_SESSION_STATE
+      const state = JSON.parse(fs.readFileSync(file, "utf8"))
+      state.sessions[sessionID].usageBaseline.tokens = 460000
+      fs.writeFileSync(`${file}.other`, JSON.stringify(state))
+      fs.renameSync(`${file}.other`, file)
+      await before()
     })
 
     await test("no network/provider call was attempted", async () => {

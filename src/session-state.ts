@@ -116,8 +116,14 @@ function readFileState(file: string): PersistedSessionState {
   return state
 }
 
-// Cache keyed by path: tests can point NIGHTMARE_SESSION_STATE at a temp file
-// without an explicit reset hook, and the plugin still reads one file per path.
+// A different OpenCode worker can atomically replace the file on reset.
+function revision(file: string): string {
+  try {
+    const stat = fs.statSync(file)
+    return `${stat.ino}:${stat.mtimeMs}:${stat.size}`
+  } catch { return "" }
+}
+let cachedRevision = ""
 let cachedPath = ""
 let cachedState: PersistedSessionState | null = null
 
@@ -133,7 +139,9 @@ function nextUpdatedAt(): number {
 
 function currentState(): PersistedSessionState {
   const file = sessionStatePath()
-  if (!cachedState || cachedPath !== file) {
+  const rev = revision(file)
+  if (!cachedState || cachedPath !== file || cachedRevision !== rev) {
+    cachedRevision = rev
     cachedPath = file
     cachedState = readFileState(file)
   }
@@ -156,6 +164,7 @@ function writeFileState(file: string, state: PersistedSessionState): boolean {
     const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", "utf8")
     fs.renameSync(tmp, file)
+    cachedRevision = revision(file)
     return true
   } catch {
     return false

@@ -170,9 +170,8 @@ Or use environment variables: `NIGHTMARE_CONFIG=/path/to/json`,
   - `/nightmare_stop` (alias `/nightmare-stop`): stop nightmare for the current session (RPC `session.set {disabled:true}`);
     budget/context gates, Mirror, auto-injection, and other `nightmare_*` tools all stop, while the destructive denylist
     stays enforced. `/nightmare-on` restores it.
-  - `/budget-refresh`: clear the **current session's budget consumption** and the hard-kill flag, keeping the soft/hard
-    values; a baseline offsets the host's cumulative tokens, so it does not immediately re-trigger hard. Usable even when
-    hard is locked (RPC `budget.reset` bypasses the budget gate).
+  - `/budget-refresh` works while locked. It sets current session and delegated totals as the new starting point and clears the lock. The same limits apply to subsequent usage. If the host cannot report current usage, check the error and retry.
+  - If the model keeps retrying tools, press `Esc`, then press it again when prompted to interrupt. Run `/budget-refresh` once idle. OpenCode 2.5.1 uses `Ctrl+C` to clear input or exit by default.
   - `/nightmare-status`: a read-only text snapshot of the current session (especially useful when the sidebar is hidden).
   - `/nightmare_quota`: read `@slkiser/opencode-quota`'s local cache and show provider balance/quota; no network, no writes,
     shows the true cache age (marked stale beyond 6h), and honestly reports an empty cache.

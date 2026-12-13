@@ -1,4 +1,9 @@
-import { recordHostUsage, getHostUsage, setSubtreeUsage, aggregateModelUsage } from "../usage.js"
+import {
+  aggregateModelUsage, getHostUsage, getUsageBaseline, normalizeTokenBuckets,
+  recordHostUsage, setSubtreeUsage, setUsageBaseline, totalTokenBuckets,
+} from "../usage.js"
+import { loadSessionState, patchSessionState } from "../session-state.js"
+import { subtreeUsage } from "../subtree-usage.js"
 import type { AgentSummary } from "../agents-injection.js"
 import { createAssesserTool } from "../agents/assesser.js"
 import { applyMirrorResult, createMirrorTool } from "../agents/mirror.js"
@@ -31,6 +36,7 @@ export type UsageSync = ReturnType<typeof hostUsage>
 export type Nightmare = Awaited<ReturnType<typeof buildNightmare>>
 
 export async function buildNightmare(host: unknown, instanceDir: string) {
+  const startedAt = Date.now()
   const cfg = await loadConfig()
   // Global persona is all-session shared and must survive reconnects: seed it
   // from config, then persist any later global write (tool or Mirror) back.
@@ -46,7 +52,7 @@ export async function buildNightmare(host: unknown, instanceDir: string) {
   const consent = createConsent(host, effectiveCfg, subagentSessions)
   const { requestAutoRunFork, resolveForkFormReply, resolveForkFormCancel } = consent
   const { triggerMirror, mirrorChildSessions, mirrorHostOf } = createMirrorRuntime(host, settings, subagentSessions, markSubagentSession)
-  const usage = hostUsage(host, subagentSessions)
+  const usage = hostUsage(host, subagentSessions, startedAt)
   const { syncHostUsage, syncSubtreeUsage, collectModels } = usage
   const { contextGuidance, onEvent } = createGate(host, effectiveCfg, usage)
   const quota = createQuotaService(cfg)
@@ -138,14 +144,80 @@ export async function buildNightmare(host: unknown, instanceDir: string) {
   }
 }
 
-function hostUsage(host: unknown, children: Set<string>) {
+/** Host session creation time (ms), or null when the host does not report it. */
+function sessionCreatedAt(info: unknown): number | null {
+  if (!info || typeof info !== "object") return null
+  const time = (info as { time?: unknown }).time
+  if (!time || typeof time !== "object") return null
+  const created = (time as { created?: unknown }).created
+  if (typeof created === "number" && Number.isFinite(created) && created > 0) return created
+  if (typeof created === "string") {
+    const parsed = Date.parse(created)
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  }
+  return null
+}
+
+function hostUsage(host: unknown, children: Set<string>, startedAt = Date.now()) {
   type Request = (args: unknown) => Promise<unknown>
   const session = (host as { session?: { get?: Request; context?: Request } } | null)?.session
   const get = session?.get?.bind(session)
   const context = session?.context?.bind(session)
-  const readSessionUsage = get ? async (sessionID: string) => {
+  const baseReadSessionUsage = get ? async (sessionID: string) => {
     try { return await get({ sessionID }) } catch { /* Older host */ }
     try { return await get({ path: { id: sessionID } }) } catch { return callSessionGet(host, sessionID) }
+  } : null
+
+  // First attach to an EXISTING session: everything the host accumulated
+  // before this plugin started (its own tokens plus delegated children) is
+  // history, not spend caused by Nightmare. Seed the same persisted baseline
+  // /budget-refresh uses, exactly once, from the first valid observation.
+  // - A baseline that already exists (persisted or in-memory) is NEVER
+  //   re-seeded: a reload must not reset a tracked session.
+  // - Sessions created after plugin startup keep their full usage.
+  // - Hosts without time.created (legacy) keep the old count-from-zero
+  //   behavior; there is no reliable way to tell history from new spend.
+  const seedHistoricalBaseline = async (sessionID: string, info: unknown): Promise<void> => {
+    const id = sessionID || "default"
+    if (getUsageBaseline(id)) return
+    const persisted = loadSessionState().sessions[id]?.usageBaseline
+    if (persisted) {
+      // Reload after an in-memory LRU eviction: restore the stored baseline.
+      setUsageBaseline(id, persisted.tokens, persisted.usd, persisted.subtreeTokens ?? 0, persisted.subtreeUsd ?? 0)
+      return
+    }
+    const rec = info && typeof info === "object" ? info as Record<string, unknown> : null
+    const tokens = rec?.tokens
+    if (!tokens || typeof tokens !== "object" || Array.isArray(tokens)) return
+    const created = sessionCreatedAt(rec)
+    if (created === null) return // legacy host: no reliable history marker
+    if (created >= startedAt) {
+      // Created after this plugin started: all spend is real. Persist an
+      // explicit zero baseline so a later reload (where this session looks
+      // historical) can never forgive it.
+      setUsageBaseline(id, 0, 0, 0, 0)
+      patchSessionState(id, { usageBaseline: { tokens: 0, usd: 0, subtreeTokens: 0, subtreeUsd: 0 } })
+      return
+    }
+    try {
+      const sessions = await listHostSessions(host)
+      const child = subtreeUsage(id, sessions, { includeRoot: false })
+      const ownTokens = totalTokenBuckets(normalizeTokenBuckets(tokens))
+      const ownUsd = typeof rec?.cost === "number" && Number.isFinite(rec.cost) ? Math.max(0, rec.cost) : 0
+      setUsageBaseline(id, ownTokens, ownUsd, child.tokens, child.usd)
+      if (child.tokens > 0 || child.usd > 0) setSubtreeUsage(id, child.tokens, child.usd)
+      patchSessionState(id, {
+        usageBaseline: { tokens: ownTokens, usd: ownUsd, subtreeTokens: child.tokens, subtreeUsd: child.usd },
+      })
+    } catch {
+      // Best effort: a failed read leaves no baseline, so the next valid
+      // observation retries (host sync lanes are single-flight).
+    }
+  }
+  const readSessionUsage = baseReadSessionUsage ? async (sessionID: string) => {
+    const info = await baseReadSessionUsage(sessionID)
+    await seedHistoricalBaseline(sessionID, info)
+    return info
   } : null
   const sync = createUsageSync({
     readSessionUsage,
