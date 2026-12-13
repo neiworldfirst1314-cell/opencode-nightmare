@@ -1,4 +1,4 @@
-# opencode-nightmare
+# Nightmare Next
 
 [English](README.en.md) | **简体中文**
 
@@ -8,13 +8,15 @@ Nightmare 帮你在 OpenCode v2 里跟踪长任务。侧栏会把子代理消耗
 
 需要验收时，用 `testflight` 跑测试，让 `assesser` 对照任务要求检查结果，列出需要返工的地方。插件没有运行时依赖，也不需要额外启动后台服务。
 
+默认侧栏显示预算和进度。点 `Subagents` 查看所有直接子会话，点 `Details` 展开配额、模型明细、会话树和插件开关。进入中断的子会话后，执行记录在上方。底部原生面板只列活跃任务，可能显示 `No active subagents`。
+
 ## 安装
 
 要求：OpenCode v2.x + Node.js >= 18。插件是源码目录，**不需要 `npm install`、不需要 build**；OpenCode 直接加载 `src/index.ts` 与 `src/tui.tsx`。
 
+从本地 Next 源码目录运行安装器。Next 沿用 `opencode-nightmare` 这个插件 ID，请先移除旧版的注册项，避免重复加载。只想在一个项目试用时，在目标项目目录运行 `node /绝对路径/opencode-nightmare-next/scripts/install.mjs --project`。
+
 ```bash
-git clone https://github.com/neiworldfirst1314-cell/opencode-nightmare.git
-cd opencode-nightmare
 node scripts/install.mjs
 ```
 
@@ -23,7 +25,7 @@ node scripts/install.mjs
 - 把 `commands/*.md`、`agents/{assesser,testflight}.md` 链接到 `~/.config/opencode/{commands,agents}`
   （Windows 无符号链接权限时自动复制，并打印 `copied (no symlink privilege)`）。
 - 备份并修改 `~/.config/opencode/opencode.json`，在 `plugins` 数组加入
-  `file:///绝对路径/opencode-nightmare/src`。保留已有插件与 `//` 注释；重复运行不会重复添加。
+  `file:///绝对路径/opencode-nightmare-next/src`。保留已有插件与 `//` 注释；重复运行不会重复添加。
 - 打印配置路径、备份路径和重启提示。
 
 常用参数：
@@ -45,23 +47,11 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 
 ```json
 {
-  "plugins": ["file:///abs/path/to/opencode-nightmare/src"]
+  "plugins": ["file:///abs/path/to/opencode-nightmare-next/src"]
 }
 ```
 
-装完**重启 OpenCode / TUI** 让插件、命令和 TUI 组件重新加载。
-
-> 需要 opencode v2.0.26（本机实测）与对应 `@opencode/plugin` 2.0.26：插件用 `Plugin.define({ id, setup })` 注册。
-> `file://` 必须指向含 `index.ts` 的目录（即 `.../opencode-nightmare/src`）；v2.0.26 只在该目录下找
-> `server` 或 `index`，不解析包根 `exports`（配包根会报 entrypoint not found），直接配单文件会被警告跳过。
-
-> 不需要 `plugin.json`；不需要 oh-my-opencode-slim。
->
-> 注册位置二选一（本机全局配置 `~/.config/opencode/opencode.json` 的
-> `plugins` 数组当前仅有 `oh-my-opencode-slim@3.0.5` 与
-> `@slkiser/opencode-quota@5.0.3`，**未含 nightmare**——如需全局生效，
-> 把上行 `file:///.../opencode-nightmare/src` 加进该数组；如仅本项目生效，
-> 加进项目根 `opencode.json` 的 `plugins` 数组即可）。
+在 OpenCode 里运行 `/reload`，用 `/nightmare-status` 检查连接。此版本用 OpenCode 2.5.1 验证。手动注册时，`file://` 指向同时包含 `index.ts` 与 `tui.tsx` 的 `src` 目录。
 
 ## 配置
 
@@ -171,22 +161,10 @@ ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（不启�
 
 安装器会先备份 `opencode.json`（`opencode.json.bak.<timestamp>`），保留已有插件和注释；只替换自己的软链/同内容副本，用户或 OMO 拥有的同名文件默认跳过，`--force` 才覆盖。`install-commands.sh` 是仅链接文件的旧入口，不注册插件。
 
-## 终端 TUI 侧栏实现（`src/tui.tsx`，独立 `./tui` 部分）
+## 开发与兼容性
 
-- server 工具仍是 `.`（`src/index.ts`）；TUI 侧栏是独立 `./tui` 部分
-  （`src/tui.tsx`，`import { Plugin } from "@opencode/plugin/tui"`）。OpenCode v2.0.26
-  经**无 package exports 的 `src` 目录**发现 `index.ts` 与 `tui.tsx`（`exports` 映射
-  仅作说明，宿主不解析它）；`tsc --noEmit` 覆盖 `src/**/*.tsx`。
-- 侧栏数据只来自 server RPC：`status.get`（budget/usage/context/clock/todo/mirror/disabled）、
-  `settings.get`（`{sessionID, scope}` 快照）、`settings.set`（`scope:"session"|"global"` 写入）、
-  `session.set`（本会话插件开关）、`clock.clear`（清除 deadline）、`quota.get`（只读余额/配额缓存）。
-  `quota.get {json:true}` 返回结构化 `{ ok, state }`，侧栏渲染为 `QUOTA / BALANCE` 段：
-  每 provider 一行（主指标 + 真实缓存年龄，>6h 追加 `stale` 并转警告色），最多 3 行
-  （compact 2 行），超出折叠为 `+N more providers`；无缓存/空缓存/无字段分别显示
-  `missing · run /quota` / `empty · run /quota` / `no values`，**从不补零**；点击行打开完整文本报告。
-  plugin 增量 usage 标 `est.`（compact 为 `~`），host 累计缺失显示 `host —`；没有本地
-  默认值，不编造数字。长文本按布局截断；session id 只显示末 4 位；RPC 错误折叠并 redact
-  明显凭证；不渲染 transcript、工具输出或完整路径。
+`src/index.ts` 负责 OpenCode 宿主接入，`src/server/` 负责工具、事件、预算门控和 RPC。`src/usage-sync.ts` 合并并发读取，预算刷新等待最新结果。`src/tui.tsx` 加载 `src/ui/` 下的侧栏和各个对话框。子代理列表直接读取宿主会话，不依赖服务端 RPC。
+
 - 会话设置：`settings.set` 默认 `scope:"session"`，只写本会话覆盖，持久化到 state 文件
   （`~/.local/state/opencode/nightmare/sessions.json`，`NIGHTMARE_SESSION_STATE` 可覆盖；LRU 100 会话），
   **不写配置文件**，其他/新会话不受影响，重启后本会话覆盖仍在。全局设置：`scope:"global"` 先改内存，
@@ -202,12 +180,9 @@ ls -la ~/.config/opencode/{commands,agents} # 只读核对宿主发现（不启�
 ## 验证
 
 ```bash
-cd opencode-nightmare && npm run typecheck     # 覆盖 src/**/*.ts 与 src/**/*.tsx
-node scripts/quota-regression.test.mjs          # 只读 quota 缓存解析
-node scripts/session-state-regression.test.mjs  # 会话覆盖/开关/baseline 持久化
-node scripts/install-regression.test.mjs        # 安装器注册/备份/幂等/项目级
-node -e "import('./src/index.ts')"             # 由 opencode 侧 ts-loader 加载（裸 node 不直接跑 ts）
+npm ci
+npm run typecheck
+npm test
 ```
-实际以宿主加载为准：在 OpenCode 中打开项目，确认 7+1 个 `nightmare_*` 工具可见、超预算/禁用行为符合 DESIGN.md 矩阵。
 
-- TUI 侧栏的真实终端视觉未在本环境验证（Node 无 OpenTUI native FFI、无 Bun，未启动宿主）；已完成 `npm run typecheck` + mocked lifecycle/设置确认检查。建议在 OpenCode 内人工核对 42 列侧栏布局、窄终端（<106 列）隐藏、以及 `/nightmare-status` fallback。
+`scripts/public-contract.test.mjs` 校验 38 个默认工具的名称与输入格式、RPC 和服务端命令。`scripts/usage-sync.test.mjs` 使用受控时钟和延迟响应验证并发刷新、失效与过期写入。真实服务商的余额和计费需要在对应账户下另行验证。

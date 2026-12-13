@@ -365,6 +365,30 @@ async function main() {
   process.env.NIGHTMARE_CONFIG = configPath
   process.env.NIGHTMARE_SESSION_STATE = sessionStatePath
 
+  await test("no budget uses both factory limits, legacy warning remains non-blocking", async () => {
+    const saved = fs.readFileSync(configPath)
+    try {
+      fs.writeFileSync(configPath, '{"autoRun":false}')
+      assert.deepEqual((await index.loadConfig()).budget, index.DEFAULT_CONFIG.budget)
+      fs.writeFileSync(configPath, '{"budget":{"limit":25,"onExceeded":"warn"}}')
+      assert.equal((await index.loadConfig()).budget.hard.limit, Number.MAX_SAFE_INTEGER)
+    } finally { fs.writeFileSync(configPath, saved) }
+  })
+  await test("config writes keep independent changes and refuse to overwrite invalid files", async () => {
+    const saved = fs.readFileSync(configPath)
+    try {
+      await Promise.all([index.persistConfigPatch({autoRun:false}), index.persistConfigPatch({persona:"test"})])
+      const config = JSON.parse(fs.readFileSync(configPath, "utf8"))
+      assert.equal(config.autoRun, false)
+      assert.equal(config.persona, "test")
+      assert.equal(config.budget.hard.limit, 200)
+      if (process.platform !== "win32") assert.equal(fs.statSync(configPath).mode & 0o777, 0o600)
+      fs.writeFileSync(configPath, "{")
+      await assert.rejects(index.persistConfigPatch({autoRun:true}))
+      assert.equal(fs.readFileSync(configPath, "utf8"), "{")
+    } finally { fs.writeFileSync(configPath, saved) }
+  })
+
   const info = {
     ses_live: { cost: 0.5, tokens: BUCKETS(100, 50, 0, 0, 0) },
   }

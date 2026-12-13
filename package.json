@@ -1,6 +1,6 @@
 {
   "name": "opencode-nightmare",
-  "version": "0.2.0",
+  "version": "0.3.0-next.1",
   "description": "Lightweight OpenCode v2 plugin: per-session budget, context thresholds, disabled-tools gate, read-only repo tools. No resident service, no heavy deps.",
   "type": "module",
   "main": "src/index.ts",
@@ -11,7 +11,7 @@
   "scripts": {
     "setup": "node scripts/install.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/usage-regression.test.mjs && node scripts/run-ledger-regression.test.mjs && node scripts/repo-ops-regression.test.mjs && node scripts/mirror-regression.test.mjs && node scripts/windows-path.test.mjs && node scripts/quota-regression.test.mjs && node scripts/session-state-regression.test.mjs && node scripts/install-regression.test.mjs && node scripts/assesser-regression.test.mjs && node scripts/fork-regression.test.mjs && node scripts/fork-confirm-regression.test.mjs && node scripts/fork-view-regression.test.mjs && node scripts/agents-quota-subtree.test.mjs"
+    "test": "node scripts/usage-regression.test.mjs && node scripts/run-ledger-regression.test.mjs && node scripts/repo-ops-regression.test.mjs && node scripts/mirror-regression.test.mjs && node scripts/windows-path.test.mjs && node scripts/quota-regression.test.mjs && node scripts/session-state-regression.test.mjs && node scripts/install-regression.test.mjs && node scripts/assesser-regression.test.mjs && node scripts/fork-regression.test.mjs && node scripts/fork-confirm-regression.test.mjs && node scripts/fork-view-regression.test.mjs && node scripts/agents-quota-subtree.test.mjs && node scripts/usage-sync.test.mjs && node scripts/public-contract.test.mjs"
   },
   "peerDependencies": {
     "@opencode/plugin": "*",

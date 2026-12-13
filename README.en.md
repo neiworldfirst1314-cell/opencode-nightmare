@@ -1,4 +1,4 @@
-# opencode-nightmare
+# Nightmare Next
 
 **English** | [简体中文](README.md)
 
@@ -8,13 +8,15 @@ Wondering where a subagent stopped? Run `/nightmare-subagents` in the parent ses
 
 When the work is ready for review, use `testflight` to run tests and `assesser` to check the results against your requirements and flag anything that needs another pass. Nightmare has no runtime dependencies and needs no separate service.
 
+The sidebar shows usage and progress. Select `Subagents` to browse direct children or `Details` for quota, model usage, the session tree and the plugin switch. When you open an interrupted session, its transcript appears above the native panel. That panel can still say `No active subagents`.
+
 ## Install
 
 Requirements: OpenCode v2.x + Node.js >= 18. The plugin is a source directory — **no `npm install`, no build step**; OpenCode loads `src/index.ts` and `src/tui.tsx` directly.
 
+Run the installer from this Next checkout. Next keeps the `opencode-nightmare` plugin ID. Remove any previous registration before enabling this checkout. To try it in one project, run `node /absolute/path/opencode-nightmare-next/scripts/install.mjs --project` from that project instead.
+
 ```bash
-git clone https://github.com/neiworldfirst1314-cell/opencode-nightmare.git
-cd opencode-nightmare
 node scripts/install.mjs
 ```
 
@@ -23,7 +25,7 @@ node scripts/install.mjs
 - Links `commands/*.md` and `agents/{assesser,testflight}.md` into `~/.config/opencode/{commands,agents}`
   (falls back to copying when Windows lacks symlink privileges, printing `copied (no symlink privilege)`).
 - Backs up and edits `~/.config/opencode/opencode.json`, adding
-  `file:///absolute/path/opencode-nightmare/src` to the `plugins` array. Existing plugins and `//` comments
+  `file:///absolute/path/opencode-nightmare-next/src` to the `plugins` array. Existing plugins and `//` comments
   are preserved; re-running never adds a duplicate entry.
 - Prints the config path, the backup path, and a restart hint.
 
@@ -46,23 +48,11 @@ Manual registration (equivalent to the installer; point the path at your clone):
 
 ```json
 {
-  "plugins": ["file:///abs/path/to/opencode-nightmare/src"]
+  "plugins": ["file:///abs/path/to/opencode-nightmare-next/src"]
 }
 ```
 
-**Restart OpenCode / the TUI** after installing so the plugin, commands, and TUI component reload.
-
-> Requires opencode v2.0.26 (verified locally) with the matching `@opencode/plugin` 2.0.26: the plugin registers via `Plugin.define({ id, setup })`.
-> `file://` must point at the directory containing `index.ts` (i.e. `.../opencode-nightmare/src`); v2.0.26 only looks for
-> `server` or `index` inside that directory and does not resolve the package-root `exports` (pointing at the package root
-> fails with "entrypoint not found"), while pointing at a single file is skipped with a warning.
-
-> No `plugin.json` needed; no oh-my-opencode-slim needed.
->
-> Registration is either/or (the local global config `~/.config/opencode/opencode.json` currently lists only
-> `oh-my-opencode-slim@3.0.5` and `@slkiser/opencode-quota@5.0.3` under `plugins` — **it does not include nightmare**).
-> For a global install, add the `file:///.../opencode-nightmare/src` line above to that array; for this project only,
-> add it to the project-root `opencode.json` `plugins` array instead.
+Run `/reload` in OpenCode, then `/nightmare-status` to check the connection. Tested with OpenCode 2.5.1. For manual registration, point `file://` at the `src` directory containing both `index.ts` and `tui.tsx`.
 
 ## Configuration
 
@@ -213,23 +203,10 @@ comments; it only replaces its own symlinks/copies with identical content, skips
 OMO by default, and overwrites them only with `--force`. `install-commands.sh` is the old file-linking-only entry point
 and does not register the plugin.
 
-## Terminal TUI sidebar implementation (`src/tui.tsx`, a separate `./tui` export)
+## Development and compatibility
 
-- The server tools remain `.` (`src/index.ts`); the TUI sidebar is a separate `./tui` export
-  (`src/tui.tsx`, `import { Plugin } from "@opencode/plugin/tui"`). OpenCode v2.0.26 discovers `index.ts` and `tui.tsx`
-  through the **`src` directory with no package `exports`** (the `exports` mapping is documentation only; the host does
-  not resolve it); `tsc --noEmit` covers `src/**/*.tsx`.
-- Sidebar data comes only from server RPC: `status.get` (budget/usage/context/clock/todo/mirror/disabled),
-  `settings.get` (`{sessionID, scope}` snapshot), `settings.set` (writes `scope:"session"|"global"`), `session.set`
-  (this session's plugin switch), `clock.clear` (clears the deadline), `quota.get` (read-only balance/quota cache).
-  `quota.get {json:true}` returns a structured `{ ok, state }`, which the sidebar renders as a `QUOTA / BALANCE` section:
-  one row per provider (primary metric + true cache age, with `stale` appended beyond 6h and a warning color), at most 3
-  rows (2 when compact), anything beyond collapsed into `+N more providers`; no cache / empty cache / missing fields show
-  `missing · run /quota` / `empty · run /quota` / `no values` respectively, and it **never zero-fills**; clicking a row
-  opens the full text report. Plugin delta usage is marked `est.` (compact shows `~`), and a missing host cumulative shows
-  `host —`; there are no local defaults and no invented numbers. Long text is truncated by layout; the session id shows
-  only the last 4 characters; RPC errors are collapsed and obvious credentials redacted; it never renders the transcript,
-  tool output, or full paths.
+`src/index.ts` connects OpenCode to the tools, events, policy and RPC handlers in `src/server/`. `src/usage-sync.ts` coalesces concurrent reads and waits for fresh usage on budget reset. `src/tui.tsx` mounts the sidebar and dialogs from `src/ui/`. The subagent browser reads host sessions directly and works independently of the server RPC.
+
 - Session settings: `settings.set` defaults to `scope:"session"`, writes only this session's override, persists to the
   state file (`~/.local/state/opencode/nightmare/sessions.json`, overridable with `NIGHTMARE_SESSION_STATE`; LRU of 100
   sessions), **never writes the config file**, does not affect other/new sessions, and the override survives a restart.
@@ -246,16 +223,9 @@ and does not register the plugin.
 ## Verification
 
 ```bash
-cd opencode-nightmare && npm run typecheck     # covers src/**/*.ts and src/**/*.tsx
-node scripts/quota-regression.test.mjs          # read-only quota cache parsing
-node scripts/session-state-regression.test.mjs  # session override/switch/baseline persistence
-node scripts/install-regression.test.mjs        # installer registration/backup/idempotency/project level
-node -e "import('./src/index.ts')"             # loaded by opencode's ts-loader (bare node cannot run ts directly)
+npm ci
+npm run typecheck
+npm test
 ```
-The host is the source of truth: open the project in OpenCode and confirm the 7+1 `nightmare_*` tools are visible and
-that over-budget/disabled behaviour matches the DESIGN.md matrix.
 
-- The real terminal look of the TUI sidebar has not been verified in this environment (Node has no OpenTUI native FFI and
-  no Bun, and the host was not started); `npm run typecheck` plus mocked lifecycle/settings checks are done. Manual
-  verification inside OpenCode is recommended for the 42-column sidebar layout, the narrow-terminal (<106 columns) hiding,
-  and the `/nightmare-status` fallback.
+`scripts/public-contract.test.mjs` checks the 38 default tool names and input schemas, RPC methods and server commands. `scripts/usage-sync.test.mjs` uses a controlled clock and delayed responses to check refreshes, invalidation and stale writes. Live balances and billing require separate provider verification.
