@@ -355,7 +355,11 @@ export function createRuntime(
     sessionID?: string,
     scope: SettingsScope = "session",
   ): Promise<SettingsSnapshot | null> => {
-    const sid = scope === "global" ? "" : String(sessionID ?? currentSessionID() ?? "default")
+    // "default" is a server-side placeholder, not a host session id: sending it
+    // makes the host reject the RPC. With no session open there is nothing to
+    // read, so report "no snapshot" instead of a raw schema error.
+    const sid = scope === "global" ? "" : String(sessionID ?? currentSessionID() ?? "")
+    if (scope === "session" && !sid) return Promise.resolve(null)
     const key = `${scope}:${sid}`
     const inflight = settingsInflight.get(key)
     if (inflight) return inflight
